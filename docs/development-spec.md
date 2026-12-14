@@ -279,7 +279,7 @@ G0 或正式测试中若持续溢出，应视为性能不达标，不能以反�
 
 每次开始前检查 `SpeechTranscriber.isAvailable`、支持语种及语言等价映射。优先新转写器；不可用时，只在本机确实支持的设备和语种上使用 DictationTranscriber。都不支持则阻止开始并说明原因，不转云端识别。[S4][S9]
 
-识别配置必须启用 `ReportingOption.volatileResults`，并为字幕与音频范围的映射启用 `ResultAttributeOption.audioTimeRange`；Dictation 回退路径使用对应模块的同类配置。不使用仅输出最终文本的默认配置替代实时路径，也不依赖早期演示中已经变动的 preset 名称。[S18]
+识别配置必须启用 `ReportingOption.volatileResults`，并为字幕与音频范围的映射启用 `ResultAttributeOption.audioTimeRange`。实时 `SpeechTranscriber` 额外启用 `.fastResults`，缩短暂定转写的交付间隔，接受早期结果可能更频繁修订的取舍。Dictation 回退路径继续使用该模块的暂定结果和时序配置。不使用仅输出最终文本的默认配置替代实时路径，也不依赖早期演示中已经变动的 preset 名称。[S18]
 
 源语言候选取设备端识别能力；目标语言候选取本地翻译框架的能力，进一步检查语言对。AI 模式也使用这个语言范围，因为它必须能随时回退本地。
 
