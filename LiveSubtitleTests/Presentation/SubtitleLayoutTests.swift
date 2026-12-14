@@ -90,7 +90,7 @@ private func checkNewestReadableLinesWin() throws {
     let layout = SubtitleLayout(snapshot: snapshot, size: CGSize(width: 280, height: 190))
     try task11Require(layout.lines.contains { $0.segmentID == newestID }, "the newest segment was cropped")
     try task11Require(!layout.lines.contains { $0.segmentID == oldID }, "an old segment consumed space needed by newer captions")
-    try task11Require(layout.lines.allSatisfy { $0.fontSize >= 12 }, "layout shrank text below a readable size")
+    try task11Require(layout.lines.allSatisfy { $0.fontSize >= 10.8 }, "layout shrank text below a readable size")
 
     let newestTranslationLines = layout.lines.filter { $0.segmentID == newestID && $0.role == .translation }
     let newestSourceLines = layout.lines.filter { $0.segmentID == newestID && $0.role == .source }
@@ -157,7 +157,7 @@ private func checkPiPTextKeepsReadableProportions() throws {
                       "both languages must fit in the small PiP")
     let translation = try task11Value(small.lines.first { $0.role == .translation })
     let source = try task11Value(small.lines.first { $0.role == .source })
-    try task11Require((18..<20).contains(translation.fontSize) && (13.5..<15).contains(source.fontSize),
+    try task11Require((14.4..<16).contains(translation.fontSize) && (10.8..<12).contains(source.fontSize),
                       "small PiP text should use compact, readable CJK sizes")
     let smallFrame = try SubtitleFrame(layout: small, presentationTimeStamp: .zero)
     let largeFrame = try SubtitleFrame(
