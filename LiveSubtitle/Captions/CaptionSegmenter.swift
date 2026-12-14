@@ -75,6 +75,7 @@ actor CaptionSegmenter: CaptionSegmenting {
         var lastUpdatedAt: MonotonicInstant
         var stable: StablePrefix
         var hasEmitted = false
+        var awaitsAlignedBoundary = false
         var lastEmittedText: String?
         var lastEmittedRevision: UInt64 = 0
         var lastEmittedStability: CaptionStability = .provisional
@@ -168,6 +169,11 @@ actor CaptionSegmenter: CaptionSegmenting {
         guard self.generation == generation else { return }
         if event.isFinal {
             if await coordinateFinal(event, generation: generation) { return }
+        } else if let active, active.awaitsAlignedBoundary,
+                  active.event.utteranceID == event.utteranceID,
+                  active.event.revision < event.revision,
+                  hasAlignedBoundary(in: event, after: active.event.audioRange.end) {
+            await closeActive(generation: generation)
         }
         guard self.generation == generation else { return }
         guard let normalized = normalizer.normalize(event) else {
@@ -213,25 +219,34 @@ actor CaptionSegmenter: CaptionSegmenting {
             }
             if let boundary = punctuationBoundary(in: active.event.text) {
                 if boundary == active.event.text.count {
-                    await closeActive(generation: generation)
-                } else {
-                    await closePrefix(characterCount: boundary, generation: generation)
+                    if active.event.isFinal {
+                        await closeActive(generation: generation)
+                    } else {
+                        await previewAtBoundary(generation: generation)
+                    }
+                    return
                 }
+                if !active.event.isFinal, split(active.event, at: boundary) == nil {
+                    await previewAtBoundary(generation: generation)
+                    return
+                }
+                await closePrefix(characterCount: boundary, generation: generation)
                 continue
             }
             if active.event.isFinal {
                 await closeActive(generation: generation)
                 return
             }
-            if elapsed(now, since: active.startedAt) >= captionNanoseconds(RuntimePolicy.preferredSegmentDuration),
+            if !active.awaitsAlignedBoundary,
+               elapsed(now, since: active.startedAt) >= captionNanoseconds(RuntimePolicy.preferredSegmentDuration),
                !active.stable.text.isEmpty {
-                await closeActive(generation: generation)
+                await previewAtBoundary(generation: generation)
                 return
             }
             if active.hasEmitted {
                 await emitCurrent(generation: generation)
-            } else if stableQualified(active.stable, now: now) {
-                await emitStablePrefix(generation: generation)
+            } else if stableQualified(active.stable, now: now), let prefix = timedStablePrefix(of: active) {
+                await emit(active, textEvent: prefix, stability: .provisional, generation: generation)
             } else if elapsed(now, since: active.startedAt) >= captionNanoseconds(RuntimePolicy.provisionalSegmentDeadline) {
                 await emitCurrent(generation: generation)
             }
@@ -251,16 +266,19 @@ actor CaptionSegmenter: CaptionSegmenting {
     private func applyDueRules(generation: UInt64) async {
         guard self.generation == generation, let active else { return }
         let now = clock.now()
-        if elapsed(now, since: active.startedAt) >= captionNanoseconds(RuntimePolicy.preferredSegmentDuration),
+        if !active.awaitsAlignedBoundary,
+           elapsed(now, since: active.startedAt) >= captionNanoseconds(RuntimePolicy.preferredSegmentDuration),
            !active.stable.text.isEmpty {
-            await closeActive(generation: generation)
-        } else if !active.hasEmitted && stableQualified(active.stable, now: now) {
-            await emitStablePrefix(generation: generation)
+            await previewAtBoundary(generation: generation)
+        } else if !active.hasEmitted, stableQualified(active.stable, now: now),
+                  let prefix = timedStablePrefix(of: active) {
+            await emit(active, textEvent: prefix, stability: .provisional, generation: generation)
         } else if !active.hasEmitted &&
                     elapsed(now, since: active.startedAt) >= captionNanoseconds(RuntimePolicy.provisionalSegmentDeadline) {
             await emitCurrent(generation: generation)
-        } else if elapsed(now, since: active.lastUpdatedAt) >= captionNanoseconds(RuntimePolicy.preferredPause) {
-            await closeActive(generation: generation)
+        } else if !active.awaitsAlignedBoundary,
+                  elapsed(now, since: active.lastUpdatedAt) >= captionNanoseconds(RuntimePolicy.preferredPause) {
+            await previewAtBoundary(generation: generation)
         }
     }
 
@@ -279,12 +297,16 @@ actor CaptionSegmenter: CaptionSegmenting {
     }
 
     private func nextDeadline(_ active: ActiveSegment) -> MonotonicInstant? {
-        var deadlines = [active.lastUpdatedAt.uptimeNanoseconds + captionNanoseconds(RuntimePolicy.preferredPause)]
-        if !active.hasEmitted && active.stable.updateCount >= RuntimePolicy.stablePrefixUpdateCount {
-            deadlines.append(active.stable.since.uptimeNanoseconds + captionNanoseconds(RuntimePolicy.stablePrefixAge))
+        var deadlines: [UInt64] = []
+        if !active.awaitsAlignedBoundary {
+            deadlines.append(active.lastUpdatedAt.uptimeNanoseconds + captionNanoseconds(RuntimePolicy.preferredPause))
+            if !active.stable.text.isEmpty {
+                deadlines.append(active.startedAt.uptimeNanoseconds + captionNanoseconds(RuntimePolicy.preferredSegmentDuration))
+            }
         }
-        if !active.stable.text.isEmpty {
-            deadlines.append(active.startedAt.uptimeNanoseconds + captionNanoseconds(RuntimePolicy.preferredSegmentDuration))
+        if !active.hasEmitted, active.stable.updateCount >= RuntimePolicy.stablePrefixUpdateCount,
+           timedStablePrefix(of: active) != nil {
+            deadlines.append(active.stable.since.uptimeNanoseconds + captionNanoseconds(RuntimePolicy.stablePrefixAge))
         }
         if !active.hasEmitted {
             deadlines.append(active.startedAt.uptimeNanoseconds + captionNanoseconds(RuntimePolicy.provisionalSegmentDeadline))
@@ -302,6 +324,14 @@ actor CaptionSegmenter: CaptionSegmenting {
         guard let canonical = matches.first else { return false }
         let matchedIDs = Set(matches.map(\.segmentID))
         closedSegments.removeAll { matchedIDs.contains($0.segmentID) }
+        var supersededIDs = matches.dropFirst().map(\.segmentID)
+        if let active, active.event.utteranceID == event.utteranceID,
+           captionCompare(active.event.audioRange.start, event.audioRange.end) == .ascending,
+           captionCompare(active.event.audioRange.end, event.audioRange.end) != .descending,
+           captionCompare(active.event.audioRange.end, event.audioRange.start) == .descending {
+            if active.hasEmitted { supersededIDs.append(active.segmentID) }
+            self.active = nil
+        }
         let final = CaptionSegment(segmentID: canonical.segmentID, utteranceID: event.utteranceID,
                                    audioRange: event.audioRange,
                                    sourceRevision: (matches.map(\.sourceRevision).max() ?? canonical.sourceRevision) + 1,
@@ -314,8 +344,8 @@ actor CaptionSegmenter: CaptionSegmenting {
             await channel?.push(.discontinuity(event.audioRange.start))
             return true
         }
-        for removed in matches.dropFirst() {
-            await channel?.push(.remove(segmentID: removed.segmentID))
+        for id in supersededIDs {
+            await channel?.push(.remove(segmentID: id))
             guard self.generation == generation else { return true }
         }
         await channel?.push(.upsert(final))
@@ -383,8 +413,30 @@ actor CaptionSegmenter: CaptionSegmenting {
                    generation: generation)
     }
 
-    private func emitStablePrefix(generation: UInt64) async {
-        guard let active else { return }
+    private func previewAtBoundary(generation: UInt64) async {
+        guard var active else { return }
+        // A pause in callbacks can occur within cumulative speech. Keep the preview
+        // revisable until the next event confirms which audio and text can be separated.
+        active.awaitsAlignedBoundary = true
+        self.active = active
+        await emitCurrent(generation: generation)
+    }
+
+    private func hasAlignedBoundary(in event: TranscriptEvent, after boundary: AudioTimestamp) -> Bool {
+        guard captionCompare(event.audioRange.end, boundary) == .descending else { return false }
+        if captionCompare(event.audioRange.start, boundary) != .ascending { return true }
+        let consumed = event.spans
+            .filter { captionCompare($0.audioRange.end, boundary) != .descending }
+            .map(\.characterRange.upperBound).max() ?? 0
+        guard consumed > 0, consumed < event.text.count,
+              let firstRemaining = event.spans.first(where: { $0.characterRange.upperBound > consumed }) else {
+            return false
+        }
+        return firstRemaining.characterRange.lowerBound >= consumed &&
+            captionCompare(firstRemaining.audioRange.start, boundary) != .ascending
+    }
+
+    private func timedStablePrefix(of active: ActiveSegment) -> TranscriptEvent? {
         var end = active.stable.text.endIndex
         while end > active.stable.text.startIndex {
             let previous = active.stable.text.index(before: end)
@@ -392,8 +444,7 @@ actor CaptionSegmenter: CaptionSegmenting {
             end = previous
         }
         let text = String(active.stable.text[..<end])
-        guard !text.isEmpty, let prefix = transcriptPrefix(active.event, characterCount: text.count) else { return }
-        await emit(active, textEvent: prefix, stability: .provisional, generation: generation)
+        return text.isEmpty ? nil : transcriptPrefix(active.event, characterCount: text.count)
     }
 
     private func emit(

@@ -54,6 +54,50 @@ struct AcceptanceCaptionTests {
         }
     }
 
+    @Test func testCumulativeJapaneseResultsReplaceOneTranslationRow() async throws {
+        try await withAcceptanceRig(mode: .local) { rig in
+            await rig.session.setDisplay(.init(displayCount: 3, displayStyle: .translationOnly))
+            let utterance = UUID()
+            let updates: [(String, Int64, Int64, Bool)] = [
+                ("ただいま", 0, 600, false),
+                ("ただいま確認", 0, 1_250, false),
+                ("ただいま確認します", 0, 2_200, false),
+                ("ただいま確認します。", 100, 2_450, true)
+            ]
+            var originalSegmentID: UUID?
+            for (revision, update) in updates.enumerated() {
+                let (text, start, end, final) = update
+                let arrival = UInt64(revision) * 950
+                rig.clock.advance(toMilliseconds: arrival)
+                let range = task06Range(start, end)
+                let coarseSpan = TranscriptSpan(characterRange: 0..<text.count, audioRange: range)
+                await rig.speech.emit(.transcript(task06Event(utteranceID: utterance,
+                    revision: UInt64(revision), text: text, range: range, spans: [coarseSpan],
+                    isFinal: final, receivedAt: rig.clock.now())))
+                rig.clock.advance(toMilliseconds: arrival + 480)
+                if revision == 1 { continue }
+                try await rig.waitForTranslation(text)
+                let snapshot = try #require(rig.renderer.latest)
+                let ids = Set(SubtitleLayout(snapshot: snapshot, size: CGSize(width: 960, height: 540))
+                    .lines.compactMap(\.segmentID))
+                #expect(snapshot.segments.count == 1)
+                #expect(ids.count == 1)
+                let id = try #require(snapshot.segments.first(where: { $0.sourceText == text })?.segmentID)
+                if let originalSegmentID { #expect(id == originalSegmentID) }
+                else { originalSegmentID = id }
+            }
+
+            await rig.emit("ただいま確認します。", at: 4_000)
+            try await integrationEventually("Distinct speech with the same text must keep its own caption") {
+                rig.renderer.latest?.segments.count == 2 &&
+                    rig.renderer.latest?.segments.allSatisfy {
+                        if case .translated = $0.translationState { return true }
+                        return false
+                    } == true
+            }
+        }
+    }
+
     // Segmenter emits remove + upsert when final speech merges provisional rows.
     // This catches a coordinator/store contract gap that isolated module suites cannot see.
     @Test func testA13MergedFinalRemovesSupersededRowsFromDisplay() async throws {
