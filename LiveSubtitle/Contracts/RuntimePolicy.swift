@@ -5,6 +5,7 @@ enum RuntimePolicy {
     static let displayCountRange = 1...10
     static let retainedSegmentLimit = 10
     static let audioBufferDuration: Duration = .seconds(2)
+    static let recognitionBacklogLimit: Duration = .milliseconds(500)
     static let aiConcurrency = 2
     static let localConcurrency = 1
     static let pendingTranslationLimit = 4

@@ -42,27 +42,38 @@ struct SubtitleTimebaseState {
 
 struct SubtitleFrame: Sendable {
     let layout: SubtitleLayout
+    let pixelSize: CGSize
     let presentationTimeStamp: CMTime
     #if !TASK11_HOST_CHECK
     let sample: CMReadySampleBuffer<CMSampleBuffer.DynamicContent>
     #endif
 
     init(layout: SubtitleLayout, presentationTimeStamp: CMTime) throws {
+        guard layout.size.width.isFinite, layout.size.height.isFinite,
+              layout.size.width > 0, layout.size.height > 0 else { throw FailureCode.pipFailed }
         self.layout = layout
+        let longSide = max(layout.size.width, layout.size.height)
+        // AVKit can report a small window while animating or resizing it. Preserve the
+        // layout aspect ratio and draw fresh glyphs into a bounded, higher-density frame.
+        let pixelLongSide = min(max(longSide, 960), 1_280)
+        pixelSize = CGSize(
+            width: max(1, (layout.size.width / longSide * pixelLongSide).rounded()),
+            height: max(1, (layout.size.height / longSide * pixelLongSide).rounded())
+        )
         self.presentationTimeStamp = presentationTimeStamp
         #if !TASK11_HOST_CHECK
-        sample = try Self.makeSample(layout: layout, presentationTimeStamp: presentationTimeStamp)
+        sample = try Self.makeSample(layout: layout, pixelSize: pixelSize, presentationTimeStamp: presentationTimeStamp)
         #endif
     }
 
     #if !TASK11_HOST_CHECK
     private nonisolated static func makeSample(
         layout: SubtitleLayout,
+        pixelSize: CGSize,
         presentationTimeStamp: CMTime
     ) throws -> CMReadySampleBuffer<CMSampleBuffer.DynamicContent> {
-        let width = Int(layout.size.width.rounded())
-        let height = Int(layout.size.height.rounded())
-        guard width > 0, height > 0 else { throw FailureCode.pipFailed }
+        let width = Int(pixelSize.width)
+        let height = Int(pixelSize.height)
         var pixel: CVPixelBuffer?
         let attributes: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
@@ -93,6 +104,7 @@ struct SubtitleFrame: Sendable {
             ) else {
                 throw FailureCode.pipFailed
             }
+            context.scaleBy(x: pixelSize.width / layout.size.width, y: pixelSize.height / layout.size.height)
             layout.draw(in: context)
         }
         var description: CMVideoFormatDescription?

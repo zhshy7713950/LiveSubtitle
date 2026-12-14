@@ -101,9 +101,10 @@ struct SubtitleLayout: Sendable {
             return
         }
 
-        let translationSize = max(18, min(34, size.height * 0.075))
-        let sourceSize = max(12, translationSize * 0.7)
-        let statusSize = max(12, min(18, size.height * 0.045))
+        let typographyHeight = min(size.height, size.width * 9 / 16)
+        let translationSize = max(20, typographyHeight * 0.115)
+        let sourceSize = max(15, typographyHeight * 0.085)
+        let statusSize = max(15, typographyHeight * 0.085)
         let statusGroup = Self.statusGroup(text: input.statusText, width: contentWidth, fontSize: statusSize)
         let availableHeight = max(0, size.height - inset * 2 - (statusGroup?.height ?? 0))
 
@@ -158,11 +159,10 @@ struct SubtitleLayout: Sendable {
     }
 
     func draw(in context: CGContext) {
-        context.setFillColor(CGColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 0.94))
+        context.setFillColor(CGColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1))
         context.fill(CGRect(origin: .zero, size: size))
         for line in lines {
-            let font = CTFontCreateUIFontForLanguage(.system, line.fontSize, nil)
-                ?? CTFontCreateWithName("Helvetica" as CFString, line.fontSize, nil)
+            let font = Self.font(for: line.role, size: line.fontSize)
             let attributes: [NSAttributedString.Key: Any] = [
                 NSAttributedString.Key(kCTFontAttributeName as String): font,
                 NSAttributedString.Key(kCTForegroundColorAttributeName as String): color(for: line.role)
@@ -177,9 +177,14 @@ struct SubtitleLayout: Sendable {
     private func color(for role: SubtitleLineRole) -> CGColor {
         switch role {
         case .translation: CGColor(gray: 1, alpha: 1)
-        case .source: CGColor(gray: 0.82, alpha: 1)
-        case .status: CGColor(gray: 0.82, alpha: 1)
+        case .source, .status: CGColor(gray: 0.92, alpha: 1)
         }
+    }
+
+    private static func font(for role: SubtitleLineRole, size: CGFloat) -> CTFont {
+        let style: CTFontUIFontType = role == .translation ? .emphasizedSystem : .system
+        return CTFontCreateUIFontForLanguage(style, size, nil)
+            ?? CTFontCreateWithName("Helvetica" as CFString, size, nil)
     }
 
     private static func segmentGroup(
@@ -244,8 +249,7 @@ struct SubtitleLayout: Sendable {
         width: CGFloat
     ) -> [DraftLine] {
         guard !text.isEmpty, width > 0 else { return [] }
-        let font = CTFontCreateUIFontForLanguage(.system, fontSize, nil)
-            ?? CTFontCreateWithName("Helvetica" as CFString, fontSize, nil)
+        let font = Self.font(for: role, size: fontSize)
         let attributes: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): font,
             NSAttributedString.Key(kCTForegroundColorAttributeName as String): color

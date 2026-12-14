@@ -143,7 +143,35 @@ private func checkLayoutHandlesEmptyNewlinesAndZeroSize() throws {
     try task11Require(waiting.lines.map(\.text) == ["等待声音"], "empty captions lost their status phrase")
 }
 
+private func checkPiPTextKeepsReadableProportions() throws {
+    let snapshot = task11Snapshot(segments: [task11Segment(source: "日本語", translation: "简体中文")])
+    let small = SubtitleLayout(snapshot: snapshot, size: CGSize(width: 320, height: 180))
+    let large = SubtitleLayout(snapshot: snapshot, size: CGSize(width: 960, height: 540))
+    for (smallLine, largeLine) in zip(small.lines, large.lines) {
+        let smallRatio = smallLine.fontSize / small.size.height
+        let largeRatio = largeLine.fontSize / large.size.height
+        try task11Require(abs(smallRatio - largeRatio) < 0.005,
+                          "resizing PiP must preserve the text-to-window scale")
+    }
+    try task11Require(small.lines.count == 2 && large.lines.count == 2,
+                      "both languages must fit in the small PiP")
+    let translation = try task11Value(small.lines.first { $0.role == .translation })
+    let source = try task11Value(small.lines.first { $0.role == .source })
+    try task11Require(translation.fontSize >= 20 && source.fontSize >= 15,
+                      "CJK glyphs in the small PiP need enough space for distinct strokes")
+    let smallFrame = try SubtitleFrame(layout: small, presentationTimeStamp: .zero)
+    let largeFrame = try SubtitleFrame(
+        layout: SubtitleLayout(snapshot: snapshot, size: CGSize(width: 1_600, height: 900)),
+        presentationTimeStamp: .zero
+    )
+    try task11Require(smallFrame.pixelSize == CGSize(width: 960, height: 540),
+                      "small PiP frames should rasterize above the requested size")
+    try task11Require(largeFrame.pixelSize == CGSize(width: 1_280, height: 720),
+                      "frame rasterization must keep the aspect ratio within a bounded pixel budget")
+}
+
 func runSubtitleLayoutChecks() throws {
+    try checkPiPTextKeepsReadableProportions()
     try checkNewestReadableLinesWin()
     try checkLayoutHandlesEmptyNewlinesAndZeroSize()
 }
@@ -539,6 +567,7 @@ private struct Task11HostChecks {
 }
 #else
 struct SubtitleLayoutTests {
+    @Test func testPiPTextKeepsReadableProportions() throws { try checkPiPTextKeepsReadableProportions() }
     @Test func testNewestReadableLinesWin() throws { try checkNewestReadableLinesWin() }
     @Test func testLayoutHandlesEmptyNewlinesAndZeroSize() throws { try checkLayoutHandlesEmptyNewlinesAndZeroSize() }
     @Test @MainActor func testDisplayChangesDoNotRestartPipeline() async throws {

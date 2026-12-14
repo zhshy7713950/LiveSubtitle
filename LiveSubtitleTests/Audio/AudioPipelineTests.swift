@@ -131,6 +131,32 @@ func checkOverflowDropsOldestAndMarksDiscontinuity() async throws {
     try task04Require(end == nil, "closed audio queue must finish")
 }
 
+func checkRecognitionOverflowResumesWithCurrentAudio() async throws {
+    let pipeline = AudioPipeline()
+    let (input, continuation) = AsyncStream<AudioSourceEvent>.makeStream(bufferingPolicy: .bufferingOldest(8))
+    let output = await pipeline.process(input, target: task04Format())
+    for index in 0..<4 {
+        let chunk = task04Chunk(sequence: UInt64(index + 1), captureFrame: Int64(index * 2_400),
+                                frameCount: 2_400, audible: index == 3)
+        continuation.yield(.chunk(chunk))
+    }
+    continuation.finish()
+    for _ in 0..<5_000 {
+        if await pipeline.activity == .audible { break }
+        await Task.yield()
+    }
+    let activity = await pipeline.activity
+    try task04Require(activity == .audible, "conversion did not process the test backlog")
+    var iterator = output.makeAsyncIterator()
+    let first = try task04Chunk(from: await iterator.next())
+    try task04Require(first.sequence == 4 && first.discontinuity,
+                      "recognition must resume on the newest chunk with one discontinuity")
+    guard case .ended? = await iterator.next() else {
+        throw Task04CheckFailure(message: "overflow must preserve the end event after current audio")
+    }
+    await pipeline.stop()
+}
+
 func checkControlEventsSurviveOverflow() async throws {
     let buffer = BoundedAudioEventBuffer()
     for index in 0..<4 {
@@ -475,6 +501,7 @@ func checkExplicitCaptureStopClearsQueuedAudio() async throws {
 func runAudioPipelineChecks() async throws {
     try checkPCMOwnershipSurvivesCallbackReturn()
     try await checkOverflowDropsOldestAndMarksDiscontinuity()
+    try await checkRecognitionOverflowResumesWithCurrentAudio()
     try await checkControlEventsSurviveOverflow()
     try await checkConsumerCancellationClosesUnderlyingStream()
     try await checkSilenceAndNoSamplesDiffer()
@@ -498,6 +525,9 @@ struct AudioPipelineTests {
     }
     @Test func testOverflowDropsOldestAndMarksDiscontinuity() async throws {
         try await checkOverflowDropsOldestAndMarksDiscontinuity()
+    }
+    @Test func testRecognitionOverflowResumesWithCurrentAudio() async throws {
+        try await checkRecognitionOverflowResumesWithCurrentAudio()
     }
     @Test func testControlEventsSurviveOverflow() async throws {
         try await checkControlEventsSurviveOverflow()

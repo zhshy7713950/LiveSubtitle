@@ -36,6 +36,13 @@ final class BoundedAudioEventBuffer: Sendable {
     private let state = Mutex(State())
     private let limit = Double(RuntimePolicy.audioBufferDuration.components.seconds)
         + Double(RuntimePolicy.audioBufferDuration.components.attoseconds) / 1e18
+    private let backlogRecoveryLimit: Double?
+
+    init(backlogRecoveryLimit: Duration? = nil) {
+        self.backlogRecoveryLimit = backlogRecoveryLimit.map {
+            Double($0.components.seconds) + Double($0.components.attoseconds) / 1e18
+        }
+    }
 
     func push(_ chunk: AudioChunk) {
         var delivery: (Waiter, AudioSourceEvent?)?
@@ -57,6 +64,14 @@ final class BoundedAudioEventBuffer: Sendable {
             }
 
             var dropped = false
+            if let backlogRecoveryLimit, value.bufferedDuration + duration > backlogRecoveryLimit,
+               !value.chunks.isEmpty {
+                // Restart recognition at current audio instead of repeatedly restarting on stale queue heads.
+                value.droppedChunkCount += value.chunks.count
+                value.chunks.removeAll(keepingCapacity: true)
+                value.bufferedDuration = value.inFlightDuration
+                dropped = true
+            }
             while value.bufferedDuration + duration > limit, !value.chunks.isEmpty {
                 let removed = value.chunks.removeFirst()
                 value.bufferedDuration -= Self.duration(of: removed)
@@ -204,7 +219,7 @@ actor AudioPipeline: AudioProcessing {
         stop()
         generation &+= 1
         let token = generation
-        let buffer = BoundedAudioEventBuffer()
+        let buffer = BoundedAudioEventBuffer(backlogRecoveryLimit: RuntimePolicy.recognitionBacklogLimit)
         outputBuffer = buffer
         do {
             _ = try AudioPCMConversion.audioFormat(for: target)
