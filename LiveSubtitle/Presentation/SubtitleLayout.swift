@@ -102,10 +102,9 @@ struct SubtitleLayout: Sendable {
         }
 
         let typographyHeight = min(size.height, size.width * 9 / 16)
-        let translationSize = max(20, typographyHeight * 0.115)
-        let sourceSize = max(15, typographyHeight * 0.085)
-        let statusSize = max(15, typographyHeight * 0.085)
-        let statusGroup = Self.statusGroup(text: input.statusText, width: contentWidth, fontSize: statusSize)
+        let translationSize = max(18, typographyHeight * 0.1035)
+        let sourceSize = max(13.5, typographyHeight * 0.0765)
+        let statusGroup = Self.statusGroup(text: input.statusText, width: contentWidth, fontSize: sourceSize)
         let availableHeight = max(0, size.height - inset * 2 - (statusGroup?.height ?? 0))
 
         let displayCount = min(max(input.displayCount, 1), RuntimePolicy.retainedSegmentLimit)

@@ -157,8 +157,8 @@ private func checkPiPTextKeepsReadableProportions() throws {
                       "both languages must fit in the small PiP")
     let translation = try task11Value(small.lines.first { $0.role == .translation })
     let source = try task11Value(small.lines.first { $0.role == .source })
-    try task11Require(translation.fontSize >= 20 && source.fontSize >= 15,
-                      "CJK glyphs in the small PiP need enough space for distinct strokes")
+    try task11Require((18..<20).contains(translation.fontSize) && (13.5..<15).contains(source.fontSize),
+                      "small PiP text should use compact, readable CJK sizes")
     let smallFrame = try SubtitleFrame(layout: small, presentationTimeStamp: .zero)
     let largeFrame = try SubtitleFrame(
         layout: SubtitleLayout(snapshot: snapshot, size: CGSize(width: 1_600, height: 900)),
