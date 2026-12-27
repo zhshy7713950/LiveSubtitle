@@ -589,6 +589,256 @@ private func checkLongDraftUsesDraftAreaWithoutOverlappingStatus() throws {
     )
 }
 
+private func task11TranslatedLines(
+    _ layout: SubtitleLayout,
+    segmentID: UUID
+) -> [SubtitleLayout.Line] {
+    layout.lines.filter {
+        $0.segmentID == segmentID &&
+            ($0.role == .translation || $0.role == .historyTranslation || $0.role == .draft)
+    }
+}
+
+private func checkConfirmationMotionScrollsAllThreeStagesContinuously() throws {
+    let size = CGSize(width: 400, height: 240)
+    let identity = task11Identity()
+    let historyID = UUID()
+    let focusID = UUID()
+    let pendingID = UUID()
+    let history = task11PresentationSegment(
+        id: historyID,
+        source: "Older history.",
+        translation: "更早的历史译文",
+        stability: .final,
+        start: 0
+    )
+    let focus = task11PresentationSegment(
+        id: focusID,
+        source: "Current focus.",
+        translation: "当前聚焦译文",
+        stability: .final,
+        start: 1_000
+    )
+    let pending = task11PresentationSegment(
+        id: pendingID,
+        source: "Pending sentence.",
+        translation: "待确认译文",
+        stability: .provisional,
+        isFinal: true,
+        start: 2_000
+    )
+    let confirmed = task11PresentationSegment(
+        id: pendingID,
+        source: "Pending sentence.",
+        translation: "待确认译文",
+        stability: .final,
+        start: 2_000
+    )
+    func input(_ segments: [CaptionSegment]) -> SubtitleLayoutInput {
+        SubtitleLayoutInput(snapshot: SubtitleSnapshot(
+            identity: identity,
+            segments: segments,
+            displayCount: 4,
+            displayStyle: .translationOnly,
+            effectiveMode: .ai,
+            status: .listening
+        ))
+    }
+    let fromInput = input([history, focus, pending])
+    let toInput = input([history, focus, confirmed])
+    let from = SubtitleLayout(input: fromInput, size: size)
+    let to = SubtitleLayout(input: toInput, size: size)
+    let samples = [CGFloat(0), 0.25, 0.5, 0.75, 1].map { progress in
+        SubtitleLayout(
+            input: toInput,
+            motion: SubtitleLayoutMotion(from: from, kind: .confirmation, progress: progress),
+            size: size
+        )
+    }
+
+    try task11Require(samples[0].lines.map(\.text) == from.lines.map(\.text),
+                      "confirmation motion did not start from the visible layout")
+    try task11Require(samples[4].lines.map(\.text) == to.lines.map(\.text),
+                      "confirmation motion did not finish at the target layout")
+
+    let fromFocus = try task11Value(task11TranslatedLines(from, segmentID: focusID).first)
+    let toFocusHistory = try task11Value(
+        task11TranslatedLines(to, segmentID: focusID).first { $0.role == .historyTranslation }
+    )
+    let fromPending = try task11Value(task11TranslatedLines(from, segmentID: pendingID).first)
+    let toPendingFocus = try task11Value(
+        task11TranslatedLines(to, segmentID: pendingID).first { $0.role == .translation }
+    )
+    let fromHistory = try task11Value(task11TranslatedLines(from, segmentID: historyID).first)
+
+    var previousFocusBaseline = fromFocus.baseline.y
+    var previousPendingBaseline = fromPending.baseline.y
+    var previousHistoryBaseline = fromHistory.baseline.y
+    for sample in samples.dropFirst() {
+        let oldFocus = try task11Value(task11TranslatedLines(sample, segmentID: focusID).first)
+        let pendingFocus = try task11Value(task11TranslatedLines(sample, segmentID: pendingID).first)
+        let shiftedHistory = try task11Value(task11TranslatedLines(sample, segmentID: historyID).first)
+        try task11Require(oldFocus.baseline.y >= previousFocusBaseline,
+                          "the old focus moved downward during confirmation")
+        try task11Require(pendingFocus.baseline.y >= previousPendingBaseline,
+                          "the pending translation moved downward instead of rising into focus")
+        try task11Require(shiftedHistory.baseline.y >= previousHistoryBaseline,
+                          "older history did not continue moving upward")
+        previousFocusBaseline = oldFocus.baseline.y
+        previousPendingBaseline = pendingFocus.baseline.y
+        previousHistoryBaseline = shiftedHistory.baseline.y
+    }
+
+    let midpoint = samples[2]
+    let movingFocus = try task11Value(task11TranslatedLines(midpoint, segmentID: focusID).first)
+    let movingPending = try task11Value(task11TranslatedLines(midpoint, segmentID: pendingID).first)
+    try task11Require(movingFocus.baseline.y > fromFocus.baseline.y &&
+                        movingFocus.baseline.y < toFocusHistory.baseline.y,
+                      "the old focus jumped instead of scrolling into history")
+    try task11Require(movingPending.baseline.y > fromPending.baseline.y &&
+                        movingPending.baseline.y < toPendingFocus.baseline.y,
+                      "the pending translation jumped instead of scrolling into focus")
+    try task11Require(movingFocus.fontSize < fromFocus.fontSize &&
+                        movingFocus.fontSize > toFocusHistory.fontSize,
+                      "the old focus did not shrink smoothly into history")
+    try task11Require(movingPending.fontSize > fromPending.fontSize &&
+                        movingPending.fontSize < toPendingFocus.fontSize,
+                      "the pending translation did not grow smoothly into focus")
+    try task11Require(movingFocus.gray > toFocusHistory.gray &&
+                        movingFocus.gray < fromFocus.gray,
+                      "the old focus color did not transition continuously")
+    try task11Require(movingPending.gray > fromPending.gray &&
+                        movingPending.gray < toPendingFocus.gray,
+                      "the pending translation color did not transition continuously")
+    try task11Require(
+        Set([historyID, focusID, pendingID]).allSatisfy { id in
+            task11TranslatedLines(midpoint, segmentID: id).count == 1
+        },
+        "confirmation motion duplicated a moving translation"
+    )
+}
+
+private func checkRevisionMotionFadesUpWithoutDuplicatingHistory() throws {
+    let size = CGSize(width: 360, height: 220)
+    let identity = task11Identity()
+    let segmentID = UUID()
+    func segment(_ translation: String) -> CaptionSegment {
+        task11PresentationSegment(
+            id: segmentID,
+            source: "A revised sentence.",
+            translation: translation,
+            stability: .final,
+            start: 0
+        )
+    }
+    func input(_ translation: String) -> SubtitleLayoutInput {
+        SubtitleLayoutInput(snapshot: SubtitleSnapshot(
+            identity: identity,
+            segments: [segment(translation)],
+            displayCount: 3,
+            displayStyle: .translationOnly,
+            effectiveMode: .local,
+            status: .listening
+        ))
+    }
+    let fromInput = input("旧版译文")
+    let toInput = input("新版译文")
+    let from = SubtitleLayout(input: fromInput, size: size)
+    let to = SubtitleLayout(input: toInput, size: size)
+    let early = SubtitleLayout(
+        input: toInput,
+        motion: SubtitleLayoutMotion(from: from, kind: .revision, progress: 0.1),
+        size: size
+    )
+    let midpoint = SubtitleLayout(
+        input: toInput,
+        motion: SubtitleLayoutMotion(from: from, kind: .revision, progress: 0.5),
+        size: size
+    )
+    let oldLine = try task11Value(early.lines.first { $0.text == "旧版译文" })
+    let newLine = try task11Value(midpoint.lines.first { $0.text == "新版译文" })
+    let targetLine = try task11Value(to.lines.first { $0.text == "新版译文" })
+    let initialLine = try task11Value(from.lines.first { $0.text == "旧版译文" })
+    try task11Require(oldLine.opacity > 0 && oldLine.opacity < 1,
+                      "the previous revision did not fade out gradually")
+    try task11Require(oldLine.baseline.y > initialLine.baseline.y,
+                      "the previous revision did not move upward while fading")
+    try task11Require(newLine.opacity > 0 && newLine.opacity < 1,
+                      "the revised translation appeared abruptly")
+    try task11Require(newLine.baseline.y < targetLine.baseline.y,
+                      "the revised translation did not rise from below")
+    try task11Require(to.lines.allSatisfy { $0.role != .historyTranslation },
+                      "a same-segment revision was duplicated into history")
+    try task11Require(
+        midpoint.lines.filter { $0.segmentID == segmentID && $0.role == .historyTranslation }.isEmpty,
+        "mid-revision motion inserted the old version into history"
+    )
+}
+
+private func checkLateHistoryConfirmationOnlyAnimatesHistory() throws {
+    let size = CGSize(width: 360, height: 220)
+    let identity = task11Identity()
+    let oldID = UUID()
+    let focusID = UUID()
+    let oldDraft = task11PresentationSegment(
+        id: oldID,
+        source: "Late old sentence.",
+        translation: "旧句迟到确认",
+        stability: .provisional,
+        isFinal: true,
+        start: 0
+    )
+    let oldFinal = task11PresentationSegment(
+        id: oldID,
+        source: "Late old sentence.",
+        translation: "旧句迟到确认",
+        stability: .final,
+        start: 0
+    )
+    let focus = task11PresentationSegment(
+        id: focusID,
+        source: "Current focus.",
+        translation: "当前聚焦不变",
+        stability: .final,
+        start: 1_000
+    )
+    func input(_ old: CaptionSegment) -> SubtitleLayoutInput {
+        SubtitleLayoutInput(snapshot: SubtitleSnapshot(
+            identity: identity,
+            segments: [old, focus],
+            displayCount: 3,
+            displayStyle: .translationOnly,
+            effectiveMode: .ai,
+            status: .listening
+        ))
+    }
+    let fromInput = input(oldDraft)
+    let toInput = input(oldFinal)
+    let from = SubtitleLayout(input: fromInput, size: size)
+    let to = SubtitleLayout(input: toInput, size: size)
+    let midpoint = SubtitleLayout(
+        input: toInput,
+        motion: SubtitleLayoutMotion(from: from, kind: .historyOnly, progress: 0.5),
+        size: size
+    )
+    let fromFocus = try task11Value(from.lines.first { $0.role == .translation })
+    let targetFocus = try task11Value(to.lines.first { $0.role == .translation })
+    let movingFocus = try task11Value(midpoint.lines.first { $0.role == .translation })
+    let historyLine = try task11Value(
+        midpoint.lines.first { $0.segmentID == oldID && $0.role == .historyTranslation }
+    )
+    let targetHistory = try task11Value(
+        to.lines.first { $0.segmentID == oldID && $0.role == .historyTranslation }
+    )
+    try task11Require(movingFocus.baseline == fromFocus.baseline &&
+                        movingFocus.baseline == targetFocus.baseline,
+                      "a late old confirmation moved the current focus")
+    try task11Require(historyLine.opacity > 0 && historyLine.opacity < 1,
+                      "the late history confirmation did not fade in")
+    try task11Require(historyLine.baseline.y < targetHistory.baseline.y,
+                      "the late history confirmation did not rise into its history slot")
+}
+
 private func checkPiPTextKeepsReadableProportions() throws {
     let snapshot = task11Snapshot(segments: [task11Segment(source: "日本語", translation: "简体中文")])
     let small = SubtitleLayout(snapshot: snapshot, size: CGSize(width: 320, height: 180))
@@ -628,6 +878,9 @@ func runSubtitleLayoutChecks() throws {
     try checkBilingualSourceStaysAbovePrimaryAndTranslationOnlyOmitsIt()
     try checkDisplayCountPreservesPrimaryAndDraftWithoutScrolling()
     try checkLongDraftUsesDraftAreaWithoutOverlappingStatus()
+    try checkConfirmationMotionScrollsAllThreeStagesContinuously()
+    try checkRevisionMotionFadesUpWithoutDuplicatingHistory()
+    try checkLateHistoryConfirmationOnlyAnimatesHistory()
 }
 
 final class Task11Clock: MonotonicClock, Sendable {
@@ -953,6 +1206,19 @@ actor Task11FrameBuilder: SubtitleFrameBuilding {
             presentationTimeStamp: presentationTimeStamp
         )
     }
+
+    func make(
+        input: SubtitleLayoutInput,
+        motion: SubtitleLayoutMotion?,
+        size: CGSize,
+        presentationTimeStamp: CMTime
+    ) async throws -> SubtitleFrame {
+        try await make(
+            input: input,
+            size: size,
+            presentationTimeStamp: presentationTimeStamp
+        )
+    }
 }
 
 @MainActor
@@ -991,6 +1257,303 @@ private func checkFrameBuildingUsesSingleSerializedWorker() async throws {
     try task11Require(!wasMainThread, "frame building remained on the main thread")
 }
 
+@MainActor
+private func checkConfirmationUsesSlowBoundedMotion() async throws {
+    let clock = Task11Clock()
+    let output = Task11FrameOutput()
+    let size = CGSize(width: 480, height: 270)
+    let renderer = SubtitleRenderer(output: output, clock: clock, renderSize: size)
+    let identity = task11Identity()
+    let history = task11PresentationSegment(
+        id: UUID(),
+        source: "History.",
+        translation: "较早历史",
+        stability: .final,
+        start: 0
+    )
+    let focus = task11PresentationSegment(
+        id: UUID(),
+        source: "Focus.",
+        translation: "当前焦点",
+        stability: .final,
+        start: 1_000
+    )
+    let pendingID = UUID()
+    let pending = task11PresentationSegment(
+        id: pendingID,
+        source: "Pending.",
+        translation: "下一句待确认",
+        stability: .provisional,
+        isFinal: true,
+        start: 2_000
+    )
+    let confirmed = task11PresentationSegment(
+        id: pendingID,
+        source: "Pending.",
+        translation: "下一句待确认",
+        stability: .final,
+        start: 2_000
+    )
+    let fromSnapshot = SubtitleSnapshot(
+        identity: identity,
+        segments: [history, focus, pending],
+        displayCount: 4,
+        displayStyle: .translationOnly,
+        effectiveMode: .ai,
+        status: .listening
+    )
+    let toSnapshot = SubtitleSnapshot(
+        identity: identity,
+        segments: [history, focus, confirmed],
+        displayCount: 4,
+        displayStyle: .translationOnly,
+        effectiveMode: .ai,
+        status: .listening
+    )
+    let fromLayout = SubtitleLayout(
+        input: SubtitleLayoutInput(snapshot: fromSnapshot),
+        size: size
+    )
+    let targetLayout = SubtitleLayout(
+        input: SubtitleLayoutInput(snapshot: toSnapshot),
+        size: size
+    )
+    let fromPending = try task11Value(
+        task11TranslatedLines(fromLayout, segmentID: pendingID).first
+    )
+    let targetPending = try task11Value(
+        task11TranslatedLines(targetLayout, segmentID: pendingID).first { $0.role == .translation }
+    )
+
+    task11Present(renderer, fromSnapshot)
+    await task11WaitUntil { output.frames.count == 1 }
+    task11Present(renderer, toSnapshot)
+    clock.advance(toMilliseconds: 99)
+    await task11Yield()
+    try task11Require(output.frames.count == 1, "motion frames exceeded the 10 fps limit")
+
+    var expectedFrameCount = 1
+    for milliseconds in stride(from: 100, through: 1_500, by: 100) {
+        clock.advance(toMilliseconds: UInt64(milliseconds))
+        expectedFrameCount += 1
+        await task11WaitUntil { output.frames.count == expectedFrameCount }
+        if milliseconds == 600 {
+            let moving = try task11Value(output.visibleFrame).layout
+            let line = try task11Value(
+                task11TranslatedLines(moving, segmentID: pendingID).first
+            )
+            try task11Require(line.baseline.y > fromPending.baseline.y &&
+                                line.baseline.y < targetPending.baseline.y,
+                              "the slow confirmation finished too early or jumped")
+        }
+    }
+    try task11Require(output.frames.count <= 17,
+                      "one confirmation produced an unbounded number of frames")
+    let final = try task11Value(output.visibleFrame).layout
+    let finalPending = try task11Value(
+        task11TranslatedLines(final, segmentID: pendingID).first { $0.role == .translation }
+    )
+    try task11Require(finalPending.baseline == targetPending.baseline,
+                      "the 1500 ms confirmation did not settle on the target focus")
+    let pts = output.frames.map(\.presentationTimeStamp)
+    for pair in zip(pts, pts.dropFirst()) {
+        try task11Require(CMTimeCompare(pair.0, pair.1) < 0,
+                          "animated frames reused a presentation timestamp")
+    }
+
+    clock.advance(toMilliseconds: 2_400)
+    await task11Yield()
+    try task11Require(output.frames.count == expectedFrameCount,
+                      "motion continued after reaching its target")
+    clock.advance(toMilliseconds: 2_500)
+    await task11WaitUntil { output.frames.count == expectedFrameCount + 1 }
+}
+
+@MainActor
+private func checkDraftRevisionDoesNotStartMotion() async throws {
+    let clock = Task11Clock()
+    let output = Task11FrameOutput()
+    let renderer = SubtitleRenderer(output: output, clock: clock)
+    let identity = task11Identity()
+    let focus = task11PresentationSegment(
+        id: UUID(),
+        source: "Settled.",
+        translation: "已确认主译文",
+        stability: .final,
+        start: 0
+    )
+    let draftID = UUID()
+    let draft = task11PresentationSegment(
+        id: draftID,
+        source: "Draft.",
+        translation: "草稿第一版",
+        stability: .provisional,
+        isFinal: true,
+        start: 1_000
+    )
+    let revisedDraft = task11PresentationSegment(
+        id: draftID,
+        source: "Draft.",
+        translation: "草稿继续修订",
+        stability: .provisional,
+        isFinal: true,
+        start: 1_000
+    )
+    func snapshot(_ draft: CaptionSegment) -> SubtitleSnapshot {
+        SubtitleSnapshot(
+            identity: identity,
+            segments: [focus, draft],
+            displayCount: 3,
+            displayStyle: .bilingual,
+            effectiveMode: .ai,
+            status: .listening
+        )
+    }
+    task11Present(renderer, snapshot(draft))
+    await task11WaitUntil { output.frames.count == 1 }
+    let initialFocus = try task11Value(
+        output.visibleFrame?.layout.lines.first { $0.role == .translation }
+    )
+    task11Present(renderer, snapshot(revisedDraft))
+    clock.advance(toMilliseconds: 100)
+    await task11WaitUntil { output.frames.count == 2 }
+    let revisedFocus = try task11Value(
+        output.visibleFrame?.layout.lines.first { $0.role == .translation }
+    )
+    try task11Require(revisedFocus.baseline == initialFocus.baseline &&
+                        revisedFocus.fontSize == initialFocus.fontSize,
+                      "a draft revision moved the confirmed focus")
+    clock.advance(toMilliseconds: 900)
+    await task11Yield()
+    try task11Require(output.frames.count == 2,
+                      "a draft revision started a multi-frame focus animation")
+    try task11Require(
+        output.visibleFrame?.layout.lines.contains { $0.text == "草稿继续修订" } == true,
+        "the revised draft was not rendered"
+    )
+}
+
+@MainActor
+private func checkMidMotionConfirmationContinuesFromDisplayedFrame() async throws {
+    let clock = Task11Clock()
+    let output = Task11FrameOutput()
+    let renderer = SubtitleRenderer(output: output, clock: clock)
+    let identity = task11Identity()
+    let first = task11PresentationSegment(
+        id: UUID(),
+        source: "First.",
+        translation: "第一句",
+        stability: .final,
+        start: 0
+    )
+    let secondID = UUID()
+    let secondDraft = task11PresentationSegment(
+        id: secondID,
+        source: "Second.",
+        translation: "第二句",
+        stability: .provisional,
+        isFinal: true,
+        start: 1_000
+    )
+    let secondFinal = task11PresentationSegment(
+        id: secondID,
+        source: "Second.",
+        translation: "第二句",
+        stability: .final,
+        start: 1_000
+    )
+    let third = task11PresentationSegment(
+        id: UUID(),
+        source: "Third.",
+        translation: "第三句",
+        stability: .final,
+        start: 2_000
+    )
+    func snapshot(_ segments: [CaptionSegment]) -> SubtitleSnapshot {
+        SubtitleSnapshot(
+            identity: identity,
+            segments: segments,
+            displayCount: 4,
+            displayStyle: .translationOnly,
+            effectiveMode: .local,
+            status: .listening
+        )
+    }
+    task11Present(renderer, snapshot([first, secondDraft]))
+    await task11WaitUntil { output.frames.count == 1 }
+    task11Present(renderer, snapshot([first, secondFinal]))
+    for milliseconds in stride(from: 100, through: 300, by: 100) {
+        clock.advance(toMilliseconds: UInt64(milliseconds))
+        await task11WaitUntil { output.frames.count == Int(milliseconds / 100) + 1 }
+    }
+    let beforeSecondConfirmation = try task11Value(output.visibleFrame).layout
+    let secondBefore = try task11Value(
+        task11TranslatedLines(beforeSecondConfirmation, segmentID: secondID).first
+    )
+    task11Present(renderer, snapshot([first, secondFinal, third]))
+    clock.advance(toMilliseconds: 400)
+    await task11WaitUntil { output.frames.count == 5 }
+    let afterSecondConfirmation = try task11Value(output.visibleFrame).layout
+    let secondAfter = try task11Value(
+        task11TranslatedLines(afterSecondConfirmation, segmentID: secondID).first
+    )
+    try task11Require(secondAfter.baseline.y >= secondBefore.baseline.y - 2,
+                      "a mid-motion confirmation jumped back to an earlier focus position")
+
+    var expectedFrameCount = 5
+    for milliseconds in stride(from: 500, through: 1_800, by: 100) {
+        clock.advance(toMilliseconds: UInt64(milliseconds))
+        expectedFrameCount += 1
+        await task11WaitUntil { output.frames.count == expectedFrameCount }
+    }
+    try task11Require(output.frames.count <= 21,
+                      "rapid confirmations queued an unbounded number of frames")
+    let final = try task11Value(output.visibleFrame).layout
+    let finalThird = try task11Value(final.lines.first { $0.role == .translation })
+    try task11Require(finalThird.text == "第三句",
+                      "the latest confirmation did not become the final focus")
+    try task11Require(
+        final.lines.contains { $0.segmentID == secondID && $0.role == .historyTranslation },
+        "the previous focus did not settle into history after the second confirmation"
+    )
+}
+
+@MainActor
+private func checkClearCancelsActiveMotion() async throws {
+    let clock = Task11Clock()
+    let output = Task11FrameOutput()
+    let renderer = SubtitleRenderer(output: output, clock: clock)
+    let identity = task11Identity()
+    let first = task11PresentationSegment(
+        id: UUID(),
+        source: "First.",
+        translation: "第一句",
+        stability: .final,
+        start: 0
+    )
+    let second = task11PresentationSegment(
+        id: UUID(),
+        source: "Second.",
+        translation: "第二句",
+        stability: .final,
+        start: 1_000
+    )
+    task11Present(renderer, task11Snapshot(segments: [first], identity: identity))
+    await task11WaitUntil { output.frames.count == 1 }
+    task11Present(renderer, task11Snapshot(segments: [first, second], identity: identity))
+    for milliseconds in stride(from: 100, through: 300, by: 100) {
+        clock.advance(toMilliseconds: UInt64(milliseconds))
+        await task11WaitUntil { output.frames.count == Int(milliseconds / 100) + 1 }
+    }
+    let framesBeforeClear = output.frames.count
+    renderer.clear()
+    await renderer.waitForClear()
+    clock.advance(toMilliseconds: 5_000)
+    await task11Yield()
+    try task11Require(output.frames.count == framesBeforeClear && output.visibleFrame == nil,
+                      "clear left an active motion frame or heartbeat alive")
+}
+
 func runSubtitleRendererChecks() async throws {
     try checkTimebaseStartsOnceUntilFlush()
     try await checkDisplayChangesDoNotRestartPipeline()
@@ -1002,6 +1565,10 @@ func runSubtitleRendererChecks() async throws {
     try await checkDuplicateSnapshotsUseHeartbeat()
     try await checkStaleSnapshotsCannotReplaceActiveSession()
     try await checkFrameBuildingUsesSingleSerializedWorker()
+    try await checkConfirmationUsesSlowBoundedMotion()
+    try await checkDraftRevisionDoesNotStartMotion()
+    try await checkMidMotionConfirmationContinuesFromDisplayedFrame()
+    try await checkClearCancelsActiveMotion()
 }
 
 func task11Value<T>(_ value: T?) throws -> T {
@@ -1063,6 +1630,15 @@ struct SubtitleLayoutTests {
     @Test func testLongDraftUsesDraftAreaWithoutOverlappingStatus() throws {
         try checkLongDraftUsesDraftAreaWithoutOverlappingStatus()
     }
+    @Test func testConfirmationMotionScrollsAllThreeStagesContinuously() throws {
+        try checkConfirmationMotionScrollsAllThreeStagesContinuously()
+    }
+    @Test func testRevisionMotionFadesUpWithoutDuplicatingHistory() throws {
+        try checkRevisionMotionFadesUpWithoutDuplicatingHistory()
+    }
+    @Test func testLateHistoryConfirmationOnlyAnimatesHistory() throws {
+        try checkLateHistoryConfirmationOnlyAnimatesHistory()
+    }
     @Test @MainActor func testDisplayChangesDoNotRestartPipeline() async throws {
         try await checkDisplayChangesDoNotRestartPipeline()
     }
@@ -1086,6 +1662,18 @@ struct SubtitleLayoutTests {
     }
     @Test @MainActor func testFrameBuildingUsesSingleSerializedWorker() async throws {
         try await checkFrameBuildingUsesSingleSerializedWorker()
+    }
+    @Test @MainActor func testConfirmationUsesSlowBoundedMotion() async throws {
+        try await checkConfirmationUsesSlowBoundedMotion()
+    }
+    @Test @MainActor func testDraftRevisionDoesNotStartMotion() async throws {
+        try await checkDraftRevisionDoesNotStartMotion()
+    }
+    @Test @MainActor func testMidMotionConfirmationContinuesFromDisplayedFrame() async throws {
+        try await checkMidMotionConfirmationContinuesFromDisplayedFrame()
+    }
+    @Test @MainActor func testClearCancelsActiveMotion() async throws {
+        try await checkClearCancelsActiveMotion()
     }
 }
 #endif

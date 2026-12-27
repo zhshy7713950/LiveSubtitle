@@ -141,6 +141,13 @@ protocol SubtitleFrameBuilding: Sendable {
         size: CGSize,
         presentationTimeStamp: CMTime
     ) async throws -> SubtitleFrame
+
+    func make(
+        input: SubtitleLayoutInput,
+        motion: SubtitleLayoutMotion?,
+        size: CGSize,
+        presentationTimeStamp: CMTime
+    ) async throws -> SubtitleFrame
 }
 
 actor SubtitleFrameBuilder: SubtitleFrameBuilding {
@@ -151,6 +158,18 @@ actor SubtitleFrameBuilder: SubtitleFrameBuilding {
     ) async throws -> SubtitleFrame {
         try SubtitleFrame(
             layout: SubtitleLayout(input: input, size: size),
+            presentationTimeStamp: presentationTimeStamp
+        )
+    }
+
+    func make(
+        input: SubtitleLayoutInput,
+        motion: SubtitleLayoutMotion?,
+        size: CGSize,
+        presentationTimeStamp: CMTime
+    ) async throws -> SubtitleFrame {
+        try SubtitleFrame(
+            layout: SubtitleLayout(input: input, motion: motion, size: size),
             presentationTimeStamp: presentationTimeStamp
         )
     }
@@ -197,11 +216,21 @@ final class ReceiverSubtitleFrameOutput: SubtitleFrameOutput {
 
 @MainActor
 final class SubtitleRenderer: SubtitleRendering {
+    private struct ActiveMotion {
+        let from: SubtitleLayout
+        var target: SubtitleLayoutInput
+        let kind: SubtitleMotionKind
+        let startUptime: UInt64
+        let duration: UInt64
+    }
+
     private struct RenderJob {
         let sessionID: UUID
         let input: SubtitleLayoutInput
         let size: CGSize
         let presentationTimeStamp: CMTime
+        let motion: SubtitleLayoutMotion?
+        let completesMotion: Bool
     }
 
     #if !TASK11_HOST_CHECK
@@ -214,8 +243,9 @@ final class SubtitleRenderer: SubtitleRendering {
     private var renderSize: CGSize
     private var activeSessionID: UUID?
     private var acceptedInput: SubtitleLayoutInput?
-    private var pendingInput: SubtitleLayoutInput?
     private var renderedInput: SubtitleLayoutInput?
+    private var activeMotion: ActiveMotion?
+    private var lastEnqueuedLayout: SubtitleLayout?
     private var renderTask: Task<Void, Never>?
     private var clearTask: Task<Void, Never>?
     private var workID: UInt64 = 0
@@ -274,15 +304,20 @@ final class SubtitleRenderer: SubtitleRendering {
         let token = workID
         await clearTask?.value
         let input = SubtitleLayoutInput(waitingForAudio: ())
-        let frame = try await builder.make(input: input, size: renderSize,
-                                           presentationTimeStamp: nextPTS(now: clock.now().uptimeNanoseconds))
+        let frame = try await builder.make(
+            input: input,
+            motion: nil,
+            size: renderSize,
+            presentationTimeStamp: nextPTS(now: clock.now().uptimeNanoseconds)
+        )
         try Task.checkCancellation()
         guard activeSessionID == sessionID, workID == token else { throw CancellationError() }
         try output.enqueue(frame)
         acceptedInput = input
         renderedInput = input
+        lastEnqueuedLayout = frame.layout
         lastRenderUptime = clock.now().uptimeNanoseconds
-        scheduleHeartbeat()
+        scheduleNext()
     }
 
     func deactivate(sessionID: UUID) {
@@ -295,17 +330,18 @@ final class SubtitleRenderer: SubtitleRendering {
         guard activeSessionID == snapshot.identity.sessionID else { return }
         let input = SubtitleLayoutInput(snapshot: snapshot)
         guard input != acceptedInput else { return }
+        let previousTarget = acceptedInput
         acceptedInput = input
-        pendingInput = input
-        schedulePending()
+        updateMotion(previousTarget: previousTarget, to: input)
+        invalidateInFlightAndSchedule()
     }
 
     func updateRenderSize(_ size: CGSize) {
         guard size.width > 0, size.height > 0, size != renderSize else { return }
         renderSize = size
-        guard let acceptedInput else { return }
-        pendingInput = acceptedInput
-        schedulePending()
+        activeMotion = nil
+        guard acceptedInput != nil else { return }
+        invalidateInFlightAndSchedule()
     }
 
     func clear() {
@@ -315,8 +351,9 @@ final class SubtitleRenderer: SubtitleRendering {
             renderTask = nil
         }
         acceptedInput = nil
-        pendingInput = nil
         renderedInput = nil
+        activeMotion = nil
+        lastEnqueuedLayout = nil
         lastRenderUptime = nil
         ptsOrigin = nil
         lastPTSTick = nil
@@ -334,29 +371,79 @@ final class SubtitleRenderer: SubtitleRendering {
         await renderTask?.value
     }
 
-    private func schedulePending() {
-        guard pendingInput != nil else {
-            scheduleHeartbeat()
+    private func updateMotion(
+        previousTarget: SubtitleLayoutInput?,
+        to input: SubtitleLayoutInput
+    ) {
+        if let active = activeMotion {
+            if active.target.primarySignature == input.primarySignature {
+                activeMotion?.target = input
+                return
+            }
+            if active.startUptime == lastRenderUptime {
+                activeMotion = nil
+                return
+            }
+        } else if previousTarget != renderedInput {
+            activeMotion = nil
             return
         }
-        if isComputing {
-            workID &+= 1
+        guard let previousTarget,
+              let kind = motionKind(from: previousTarget, to: input),
+              let fromLayout = lastEnqueuedLayout,
+              fromLayout.size == renderSize else {
+            activeMotion = nil
             return
         }
         let now = clock.now().uptimeNanoseconds
-        let deadline: UInt64
-        if let lastRenderUptime {
-            let interval = UInt64(1_000_000_000 / max(RuntimePolicy.maximumRenderFPS, 1))
-            deadline = max(now, lastRenderUptime &+ interval)
-        } else {
-            deadline = now
-        }
-        startTask(deadline: deadline)
+        let duration: UInt64 = kind == .historyOnly ? 420_000_000 : 1_500_000_000
+        activeMotion = ActiveMotion(
+            from: fromLayout,
+            target: input,
+            kind: kind,
+            startUptime: now,
+            duration: duration
+        )
     }
 
-    private func scheduleHeartbeat() {
-        guard renderedInput != nil, pendingInput == nil, !isComputing, let lastRenderUptime else { return }
-        startTask(deadline: lastRenderUptime &+ 1_000_000_000)
+    private func motionKind(
+        from: SubtitleLayoutInput,
+        to: SubtitleLayoutInput
+    ) -> SubtitleMotionKind? {
+        if from.primarySignature == to.primarySignature {
+            return from.historySignatures == to.historySignatures ? nil : .historyOnly
+        }
+        guard let new = to.primarySignature else { return nil }
+        guard let old = from.primarySignature else { return .confirmation }
+        return old.segmentID == new.segmentID ? .revision : .confirmation
+    }
+
+    private func invalidateInFlightAndSchedule() {
+        if isComputing {
+            workID &+= 1
+        } else {
+            scheduleNext()
+        }
+    }
+
+    private var needsStaticRender: Bool {
+        guard let acceptedInput else { return false }
+        return acceptedInput != renderedInput || lastEnqueuedLayout?.size != renderSize
+    }
+
+    private func scheduleNext() {
+        guard !isComputing else { return }
+        let now = clock.now().uptimeNanoseconds
+        let interval = UInt64(1_000_000_000 / max(RuntimePolicy.maximumRenderFPS, 1))
+        if activeMotion != nil || needsStaticRender {
+            let deadline = lastRenderUptime.map { max(now, $0 &+ interval) } ?? now
+            startTask(deadline: deadline)
+        } else if renderedInput != nil, let lastRenderUptime {
+            startTask(deadline: lastRenderUptime &+ 1_000_000_000)
+        } else {
+            renderTask?.cancel()
+            renderTask = nil
+        }
     }
 
     private func startTask(deadline: UInt64) {
@@ -377,6 +464,7 @@ final class SubtitleRenderer: SubtitleRendering {
             do {
                 let frame = try await self.builder.make(
                     input: job.input,
+                    motion: job.motion,
                     size: job.size,
                     presentationTimeStamp: job.presentationTimeStamp
                 )
@@ -388,31 +476,56 @@ final class SubtitleRenderer: SubtitleRendering {
     }
 
     private func makeJob() -> RenderJob? {
-        guard let activeSessionID, let input = pendingInput ?? renderedInput else { return nil }
+        guard let activeSessionID else { return nil }
+        let now = clock.now().uptimeNanoseconds
+        if let motion = activeMotion {
+            let elapsed = now >= motion.startUptime ? now - motion.startUptime : 0
+            let progress = motion.duration == 0
+                ? 1
+                : min(1, CGFloat(elapsed) / CGFloat(motion.duration))
+            return RenderJob(
+                sessionID: activeSessionID,
+                input: motion.target,
+                size: renderSize,
+                presentationTimeStamp: nextPTS(now: now),
+                motion: SubtitleLayoutMotion(
+                    from: motion.from,
+                    kind: motion.kind,
+                    progress: progress
+                ),
+                completesMotion: progress >= 1
+            )
+        }
+        guard let input = acceptedInput else { return nil }
         return RenderJob(
             sessionID: activeSessionID,
             input: input,
             size: renderSize,
-            presentationTimeStamp: nextPTS(now: clock.now().uptimeNanoseconds)
+            presentationTimeStamp: nextPTS(now: now),
+            motion: nil,
+            completesMotion: false
         )
     }
 
     private func finish(_ frame: SubtitleFrame, job: RenderJob, workID: UInt64) {
         isComputing = false
         guard self.workID == workID, activeSessionID == job.sessionID else {
-            schedulePending()
+            scheduleNext()
             return
         }
         do {
             try output.enqueue(frame)
-            renderedInput = job.input
-            if pendingInput == job.input { pendingInput = nil }
+            lastEnqueuedLayout = frame.layout
             lastRenderUptime = clock.now().uptimeNanoseconds
-            if pendingInput == nil {
-                scheduleHeartbeat()
-            } else {
-                schedulePending()
+            if job.motion == nil {
+                renderedInput = job.input
+            } else if job.completesMotion {
+                if activeMotion?.target == job.input {
+                    activeMotion = nil
+                }
+                renderedInput = job.input
             }
+            scheduleNext()
         } catch {
             let failure = error as? FailureCode ?? .pipFailed
             clear()
@@ -423,7 +536,7 @@ final class SubtitleRenderer: SubtitleRendering {
     private func finishBuildFailure(_ error: any Error, workID: UInt64) {
         isComputing = false
         guard self.workID == workID else {
-            schedulePending()
+            scheduleNext()
             return
         }
         let failure = error as? FailureCode ?? .pipFailed

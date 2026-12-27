@@ -129,3 +129,57 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
 - G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证；本轮未请求真实服务。
 - 模拟器测试不能证明真机 PiP 的系统行为；安装和启动成功也不能写成 G0 通过。
 - 本分支的正式文档仍是基线版本，旧的“更新中”设计措辞需由集成人按上面的文档请求同步。
+
+---
+
+# TASK-11 A+B 慢速三阶段滚动动画交接
+
+- 基线 commit：`4293ea5`（`main`）。
+- 任务分支 / commit：`codex/pip-focus-ab`；前置实现 `8054de0`、交接 `879f43e`，本轮慢速动画随本分支后续提交。
+- 前置报告：本文件上方“TASK-11 A+B 固定主译文与灰色草稿修订交接”。
+- 状态：待审查；已安装并启动到已连接 iPhone，真实 PiP 上的慢速动画视觉验收待用户完成。
+
+## 改动
+
+- `LiveSubtitle/Presentation/SubtitleLayout.swift`：为布局输入补充主译文与历史语义签名，新增 `SubtitleMotionKind`（`confirmation`、`revision`、`historyOnly`）和 `SubtitleLayoutMotion`。动画按语义译文块插值位置、字号、灰度与透明度，而不是按行号拼接，保留换行与三阶段内容身份。
+- 新确认结果：旧焦点移入历史并缩小变灰，待确认译文从草稿区升至白色大字号焦点，历史整体上移，最旧历史淡出；新确认的历史块从下方淡入。状态行不参与滚动。
+- 同句修订：旧焦点向上淡出，新版本从下方升入焦点，不重复插入历史。迟到旧句确认只在历史区淡入，不抢占当前焦点。
+- 草稿内容更新、状态变化、`displayCount` 与显示模式变化不启动焦点滚动；尺寸变化会结束当前动画并按新尺寸重排。
+- `LiveSubtitle/Presentation/SubtitleRenderer.swift`：确认与同句修订使用 1500 ms 慢速滚动，迟到历史确认使用 420 ms 淡入；动画帧继续遵守 `RuntimePolicy.maximumRenderFPS`（当前 10 fps，最多约 15 帧），完成后恢复 1 秒心跳。PTS 保持单调。
+- 连续确认合并到最新目标：首帧尚未输出时直接以最新快照为目标；动画已输出后再次确认时，从最近一次实际入队的布局继续到新目标，不跳回旧位置。旧构建结果按 workID 丢弃；`clear`、`deactivate`、尺寸变化和失败路径均终止动画状态。
+- `LiveSubtitleTests/Presentation/SubtitleLayoutTests.swift`：新增 7 项行为测试，覆盖三阶段连续滚动、同句修订不重复历史、迟到历史确认不抢焦点、1500 ms／10 fps 有界慢速动画、草稿修订不启动动画、动画中再次确认无缝续接、`clear` 取消动画；`SubtitleLayoutTests` 由 22 项增至 29 项。
+- 未修改 PiP、Session、Scheduling、AI、公共 Contracts、Config、Xcode 工程或 App 装配。
+
+## 类型与装配
+
+- 新增和调整的 `SubtitleMotionKind`、`SubtitleLayoutMotion`、`SubtitleLayoutInput` 签名与 `SubtitleLayout.Line` 颜色／透明度字段均为 Presentation 内部类型，无公共 Contracts 或 App 装配变化。
+- `SubtitleFrameBuilding` 的动画路径显式接收 `SubtitleLayoutMotion?`，不再通过默认扩展静默忽略动画；测试注入接口继续位于模块内部。
+
+## 流、上限与取消
+
+- 仍只有单个待绘快照和单个可取消渲染任务；动画不按确认次数排队视频帧，连续确认只更新最新目标。
+- 10 fps 节流同时约束动画、静态重绘与心跳；渲染计算期间的新快照只保留最新一份。clear／deactivate 递增 workID 并 flush，晚到帧和旧会话快照不能重新进入显示层。
+- 动画只处理内存中的 `Sendable` 布局值；字幕正文不落盘、不上传、不写日志。
+
+## 验证
+
+| 命令或设备步骤 | 环境 / 用例数 | 结果 | 未通过原因 |
+| --- | --- | --- | --- |
+| `TASK11_HOST_CHECK` 同源行为检查 | Swift 6 严格并发、warnings-as-errors | 最终实现通过；迭代期间连续 20 轮通过 | 不执行真实 AVKit／设备行为 |
+| `./scripts/verify.sh` | 最终实现；文档、plist、device-debug、device-release、simulator-tests 构建 | 退出码 0，全部构建通过 | 构建证据，不代替行为测试或 G0 |
+| `./scripts/test.sh '<simulator-UDID>' -only-testing:LiveSubtitleTests/SubtitleLayoutTests` | iOS 27.3 模拟器 / iPhone 17；29 项 | 29 项通过 | 模拟器布局证据，不证明真机 PiP 观感 |
+| `./scripts/test.sh '<simulator-UDID>' -parallel-testing-enabled NO -only-testing:LiveSubtitleTests CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-` | iOS 27.3 模拟器 / iPhone 17；31 suites / 262 tests | 262 项全部通过 | 模拟器行为证据，不代替真机链路 |
+| 自动开发签名真机 Debug 构建 | 已连接 iPhone 17 Pro；本轮工作树 | 构建成功；`codesign --verify --deep --strict` 通过 | 构建与签名证据 |
+| `xcrun devicectl device install app` / `process launch` | 同一已连接设备；本轮构建包 | 安装成功并启动成功 | 仅安装启动证据，不是 G0 或真实 PiP 视觉验收 |
+| 任务卡逐项验收 | 固定 snapshot、fake clock 与 7 项新增动画回归 | 三阶段滚动、修订、迟到历史、慢速有界、无动画边界、连续确认和 clear 均有通过证据 | 真实 iPhone PiP 动画丝滑度与不闪屏观感未验证 |
+
+## 契约请求
+
+- 无公共 Contracts 变化，无需集成人修改 App 装配。
+- 请集成人同步正式设计文档：`docs/development-spec.md` §9.3／§12.1 中确认与修订的 1500 ms 三阶段上滚、迟到历史确认的 420 ms 淡入、10 fps 上限、草稿／状态不触发滚动，以及连续确认合并和取消规则。本分支未覆盖正式文档。
+
+## 未验证与已知问题
+
+- 真实 iPhone PiP 上的慢速动画丝滑度、是否仍有闪屏感、连续确认时的视觉连续性、同句修订、迟到历史、拖动、缩放和恢复行为待用户真机确认。
+- 当前渲染策略上限为 10 fps，慢速动画约 15 帧；测试证明节奏有界且位置连续，不能替代真机视觉流畅度验收。
+- G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证；安装与启动成功不能写成 G0 或真实 PiP 验收通过。

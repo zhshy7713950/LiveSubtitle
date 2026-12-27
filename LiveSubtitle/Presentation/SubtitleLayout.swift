@@ -2,7 +2,7 @@ import CoreGraphics
 import CoreText
 import Foundation
 
-enum SubtitleLineRole: Sendable {
+enum SubtitleLineRole: Equatable, Sendable {
     case translation
     case source
     case historyTranslation
@@ -28,6 +28,46 @@ struct SubtitleLayoutInput: Equatable, Sendable {
     let displayCount: Int
     let translationOnly: Bool
     let statusText: String?
+
+    struct PrimarySignature: Equatable, Sendable {
+        let segmentID: UUID
+        let translationText: String
+    }
+
+    struct HistorySignature: Equatable, Sendable {
+        let segmentID: UUID
+        let translationText: String
+        let sourceText: String
+    }
+
+    var primarySignature: PrimarySignature? {
+        guard let segment = segments.last(where: {
+            $0.kind == .committed && !($0.translationText ?? "").isEmpty
+        }), let translationText = segment.translationText else {
+            return nil
+        }
+        return PrimarySignature(segmentID: segment.segmentID, translationText: translationText)
+    }
+
+    var historySignatures: [HistorySignature] {
+        guard let primaryIndex = segments.lastIndex(where: {
+            $0.kind == .committed && !($0.translationText ?? "").isEmpty
+        }) else {
+            return []
+        }
+        return segments[..<primaryIndex].compactMap { segment in
+            guard segment.kind == .committed,
+                  let translationText = segment.translationText,
+                  !translationText.isEmpty else {
+                return nil
+            }
+            return HistorySignature(
+                segmentID: segment.segmentID,
+                translationText: translationText,
+                sourceText: segment.sourceText
+            )
+        }
+    }
 
     init(waitingForAudio: Void) {
         segments = []
@@ -90,13 +130,27 @@ struct SubtitleLayoutInput: Equatable, Sendable {
     }
 }
 
-struct SubtitleLayout: Sendable {
-    struct Line: Sendable {
+enum SubtitleMotionKind: Equatable, Sendable {
+    case confirmation
+    case revision
+    case historyOnly
+}
+
+struct SubtitleLayoutMotion: Sendable {
+    let from: SubtitleLayout
+    let kind: SubtitleMotionKind
+    let progress: CGFloat
+}
+
+struct SubtitleLayout: Equatable, Sendable {
+    struct Line: Equatable, Sendable {
         let text: String
         let role: SubtitleLineRole
         let segmentID: UUID?
         let fontSize: CGFloat
         let baseline: CGPoint
+        let gray: CGFloat
+        let opacity: CGFloat
     }
 
     private struct FontMetrics: Sendable {
@@ -130,9 +184,29 @@ struct SubtitleLayout: Sendable {
     }
 
     init(input: SubtitleLayoutInput, size: CGSize) {
+        self.init(input: input, motion: nil, size: size)
+    }
+
+    init(input: SubtitleLayoutInput, motion: SubtitleLayoutMotion?, size: CGSize) {
         self.size = size
         guard size.width > 0, size.height > 0 else {
             lines = []
+            return
+        }
+        if let motion {
+            let target = SubtitleLayout(input: input, size: size)
+            if motion.progress <= 0 {
+                lines = motion.from.lines
+            } else if motion.progress >= 1 {
+                lines = target.lines
+            } else {
+                lines = Self.motionLines(
+                    from: motion.from,
+                    to: target,
+                    kind: motion.kind,
+                    progress: motion.progress
+                )
+            }
             return
         }
 
@@ -324,14 +398,313 @@ struct SubtitleLayout: Sendable {
         lines = positioned
     }
 
+    private enum MotionFamily: Hashable {
+        case translation
+        case source
+        case status
+    }
+
+    private struct MotionKey: Hashable {
+        let segmentID: UUID?
+        let family: MotionFamily
+    }
+
+    private struct MotionBlock {
+        let lines: [Line]
+
+        var firstBaseline: CGFloat { lines.first?.baseline.y ?? 0 }
+        var fontSize: CGFloat { lines.first?.fontSize ?? 0 }
+        var gray: CGFloat { lines.first?.gray ?? 0 }
+        var opacity: CGFloat { lines.first?.opacity ?? 0 }
+        var role: SubtitleLineRole { lines.first?.role ?? .status }
+    }
+
+    private static func motionLines(
+        from: SubtitleLayout,
+        to: SubtitleLayout,
+        kind: SubtitleMotionKind,
+        progress: CGFloat
+    ) -> [Line] {
+        let fromBlocks = motionBlocks(from)
+        let toBlocks = motionBlocks(to)
+        let fromOrder = motionOrder(from)
+        let toOrder = motionOrder(to)
+        var orderedKeys = toOrder
+        for key in fromOrder where !orderedKeys.contains(key) {
+            orderedKeys.append(key)
+        }
+        let revisionKey: MotionKey? = kind == .revision
+            ? from.lines.first { $0.role == .translation }.map(motionKey(for:))
+            : nil
+        let draftAnchor = fromOrder.compactMap { fromBlocks[$0] }.first { $0.role == .draft }
+        let eased = ease(progress)
+        var result: [Line] = []
+
+        for key in orderedKeys {
+            let fromBlock = fromBlocks[key]
+            let toBlock = toBlocks[key]
+
+            if key == revisionKey {
+                if let fromBlock {
+                    let fade = ease(min(1, max(0, progress / 0.22)))
+                    result.append(contentsOf: transformed(
+                        fromBlock,
+                        firstBaseline: fromBlock.firstBaseline +
+                            max(6, to.size.height * 0.06) * fade,
+                        fontScale: 1 - 0.02 * fade,
+                        gray: fromBlock.gray,
+                        opacity: fromBlock.opacity * (1 - fade),
+                        role: fromBlock.role
+                    ))
+                }
+                if let toBlock {
+                    let startBaseline = draftAnchor?.firstBaseline ??
+                        (toBlock.firstBaseline - to.size.height * 0.28)
+                    let startScale = draftAnchor.map {
+                        clamp($0.fontSize / max(toBlock.fontSize, 0.001), 0.52, 0.82)
+                    } ?? 0.78
+                    let startGray = draftAnchor?.gray ?? 0.62
+                    let startOpacity = draftAnchor.map { min($0.opacity, 0.88) } ?? 0
+                    result.append(contentsOf: transformed(
+                        toBlock,
+                        firstBaseline: lerp(startBaseline, toBlock.firstBaseline, eased),
+                        fontScale: lerp(startScale, 1, eased),
+                        gray: lerp(startGray, toBlock.gray, eased),
+                        opacity: lerp(startOpacity, toBlock.opacity, eased),
+                        role: toBlock.role
+                    ))
+                }
+                continue
+            }
+
+            switch (fromBlock, toBlock) {
+            case let (fromBlock?, toBlock?):
+                let movesFocusToHistory =
+                    (fromBlock.role == .translation && toBlock.role == .historyTranslation) ||
+                    (fromBlock.role == .source && toBlock.role == .historySource)
+                if movesFocusToHistory {
+                    let endScale = clamp(
+                        toBlock.fontSize / max(fromBlock.fontSize, 0.001),
+                        0.5,
+                        1.2
+                    )
+                    result.append(contentsOf: transformed(
+                        fromBlock,
+                        firstBaseline: lerp(fromBlock.firstBaseline, toBlock.firstBaseline, eased),
+                        fontScale: lerp(1, endScale, eased),
+                        gray: lerp(fromBlock.gray, toBlock.gray, eased),
+                        opacity: lerp(fromBlock.opacity, toBlock.opacity, eased),
+                        role: fromBlock.role
+                    ))
+                } else if fromBlock.role == .draft && toBlock.role == .translation {
+                    let startScale = clamp(
+                        fromBlock.fontSize / max(toBlock.fontSize, 0.001),
+                        0.52,
+                        0.82
+                    )
+                    result.append(contentsOf: transformed(
+                        toBlock,
+                        firstBaseline: lerp(fromBlock.firstBaseline, toBlock.firstBaseline, eased),
+                        fontScale: lerp(startScale, 1, eased),
+                        gray: lerp(fromBlock.gray, toBlock.gray, eased),
+                        opacity: lerp(min(fromBlock.opacity, 0.88), toBlock.opacity, eased),
+                        role: toBlock.role
+                    ))
+                } else {
+                    let startScale = clamp(
+                        fromBlock.fontSize / max(toBlock.fontSize, 0.001),
+                        0.5,
+                        1.5
+                    )
+                    result.append(contentsOf: transformed(
+                        toBlock,
+                        firstBaseline: lerp(fromBlock.firstBaseline, toBlock.firstBaseline, eased),
+                        fontScale: lerp(startScale, 1, eased),
+                        gray: lerp(fromBlock.gray, toBlock.gray, eased),
+                        opacity: lerp(fromBlock.opacity, toBlock.opacity, eased),
+                        role: toBlock.role
+                    ))
+                }
+
+            case let (fromBlock?, nil):
+                let lift: CGFloat
+                let endScale: CGFloat
+                switch fromBlock.role {
+                case .translation:
+                    lift = max(6, to.size.height * 0.06)
+                    endScale = 0.98
+                case .historyTranslation, .historySource:
+                    lift = to.size.height * 0.16
+                    endScale = 1
+                case .draft, .source, .status:
+                    lift = 8
+                    endScale = 1
+                }
+                result.append(contentsOf: transformed(
+                    fromBlock,
+                    firstBaseline: fromBlock.firstBaseline + lift * eased,
+                    fontScale: lerp(1, endScale, eased),
+                    gray: fromBlock.gray,
+                    opacity: fromBlock.opacity * (1 - eased),
+                    role: fromBlock.role
+                ))
+
+            case let (nil, toBlock?):
+                switch toBlock.role {
+                case .translation:
+                    let startBaseline = draftAnchor?.firstBaseline ??
+                        (toBlock.firstBaseline - to.size.height * 0.28)
+                    let startScale = draftAnchor.map {
+                        clamp($0.fontSize / max(toBlock.fontSize, 0.001), 0.52, 0.82)
+                    } ?? 0.78
+                    let startGray = draftAnchor?.gray ?? 0.62
+                    let startOpacity = draftAnchor.map { min($0.opacity, 0.88) } ?? 0
+                    result.append(contentsOf: transformed(
+                        toBlock,
+                        firstBaseline: lerp(startBaseline, toBlock.firstBaseline, eased),
+                        fontScale: lerp(startScale, 1, eased),
+                        gray: lerp(startGray, toBlock.gray, eased),
+                        opacity: lerp(startOpacity, toBlock.opacity, eased),
+                        role: toBlock.role
+                    ))
+                case .historyTranslation, .historySource:
+                    result.append(contentsOf: transformed(
+                        toBlock,
+                        firstBaseline: lerp(toBlock.firstBaseline - 10, toBlock.firstBaseline, eased),
+                        fontScale: 1,
+                        gray: toBlock.gray,
+                        opacity: eased * toBlock.opacity,
+                        role: toBlock.role
+                    ))
+                case .draft:
+                    let delayed = ease(clamp((progress - 0.17) / 0.83, 0, 1))
+                    result.append(contentsOf: transformed(
+                        toBlock,
+                        firstBaseline: lerp(toBlock.firstBaseline - 8, toBlock.firstBaseline, delayed),
+                        fontScale: 1,
+                        gray: toBlock.gray,
+                        opacity: delayed * toBlock.opacity,
+                        role: toBlock.role
+                    ))
+                case .source:
+                    result.append(contentsOf: transformed(
+                        toBlock,
+                        firstBaseline: lerp(toBlock.firstBaseline - 8, toBlock.firstBaseline, eased),
+                        fontScale: 1,
+                        gray: toBlock.gray,
+                        opacity: eased * toBlock.opacity,
+                        role: toBlock.role
+                    ))
+                case .status:
+                    result.append(contentsOf: toBlock.lines)
+                }
+
+            case (nil, nil):
+                break
+            }
+        }
+        return result
+    }
+
+    private static func motionBlocks(_ layout: SubtitleLayout) -> [MotionKey: MotionBlock] {
+        var grouped: [MotionKey: [Line]] = [:]
+        for line in layout.lines {
+            grouped[motionKey(for: line), default: []].append(line)
+        }
+        var blocks: [MotionKey: MotionBlock] = [:]
+        for (key, lines) in grouped {
+            blocks[key] = MotionBlock(lines: lines.sorted { $0.baseline.y > $1.baseline.y })
+        }
+        return blocks
+    }
+
+    private static func motionOrder(_ layout: SubtitleLayout) -> [MotionKey] {
+        var keys: [MotionKey] = []
+        for line in layout.lines {
+            let key = motionKey(for: line)
+            if !keys.contains(key) { keys.append(key) }
+        }
+        return keys
+    }
+
+    private static func motionKey(for line: Line) -> MotionKey {
+        let family: MotionFamily
+        switch line.role {
+        case .translation, .historyTranslation, .draft:
+            family = .translation
+        case .source, .historySource:
+            family = .source
+        case .status:
+            family = .status
+        }
+        return MotionKey(segmentID: line.segmentID, family: family)
+    }
+
+    private static func transformed(
+        _ block: MotionBlock,
+        firstBaseline: CGFloat,
+        fontScale: CGFloat,
+        gray: CGFloat,
+        opacity: CGFloat,
+        role: SubtitleLineRole
+    ) -> [Line] {
+        guard opacity > 0.001, fontScale > 0 else { return [] }
+        return block.lines.map { line in
+            Line(
+                text: line.text,
+                role: role,
+                segmentID: line.segmentID,
+                fontSize: max(1, line.fontSize * fontScale),
+                baseline: CGPoint(
+                    x: line.baseline.x,
+                    y: firstBaseline + (line.baseline.y - block.firstBaseline) * fontScale
+                ),
+                gray: gray,
+                opacity: opacity
+            )
+        }
+    }
+
+    private static func lerp(_ start: CGFloat, _ end: CGFloat, _ progress: CGFloat) -> CGFloat {
+        start + (end - start) * progress
+    }
+
+    private static func clamp(_ value: CGFloat, _ lower: CGFloat, _ upper: CGFloat) -> CGFloat {
+        min(max(value, lower), upper)
+    }
+
+    private static func ease(_ progress: CGFloat) -> CGFloat {
+        let target = clamp(progress, 0, 1)
+        var low: CGFloat = 0
+        var high: CGFloat = 1
+        for _ in 0..<12 {
+            let mid = (low + high) / 2
+            if cubic(mid, 0.22, 0.2) < target {
+                low = mid
+            } else {
+                high = mid
+            }
+        }
+        return cubic((low + high) / 2, 0.8, 1)
+    }
+
+    private static func cubic(_ value: CGFloat, _ first: CGFloat, _ second: CGFloat) -> CGFloat {
+        let inverse = 1 - value
+        return 3 * inverse * inverse * value * first +
+            3 * inverse * value * value * second +
+            value * value * value
+    }
+
     func draw(in context: CGContext) {
         context.setFillColor(CGColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1))
         context.fill(CGRect(origin: .zero, size: size))
         for line in lines {
+            guard line.opacity > 0.001 else { continue }
             let font = Self.font(for: line.role, size: line.fontSize)
             let attributes: [NSAttributedString.Key: Any] = [
                 NSAttributedString.Key(kCTFontAttributeName as String): font,
-                NSAttributedString.Key(kCTForegroundColorAttributeName as String): color(for: line.role)
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String):
+                    CGColor(gray: line.gray, alpha: line.opacity)
             ]
             let attributed = NSAttributedString(string: line.text, attributes: attributes)
             let coreTextLine = CTLineCreateWithAttributedString(attributed)
@@ -340,20 +713,20 @@ struct SubtitleLayout: Sendable {
         }
     }
 
-    private func color(for role: SubtitleLineRole) -> CGColor {
+    private static func color(for role: SubtitleLineRole) -> (gray: CGFloat, opacity: CGFloat) {
         switch role {
         case .translation:
-            CGColor(gray: 1, alpha: 1)
+            (1, 1)
         case .source:
-            CGColor(gray: 0.78, alpha: 1)
+            (0.78, 1)
         case .historyTranslation:
-            CGColor(gray: 0.68, alpha: 1)
+            (0.68, 1)
         case .historySource:
-            CGColor(gray: 0.54, alpha: 1)
+            (0.54, 1)
         case .draft:
-            CGColor(gray: 0.62, alpha: 1)
+            (0.62, 1)
         case .status:
-            CGColor(gray: 0.82, alpha: 1)
+            (0.82, 1)
         }
     }
 
@@ -415,12 +788,15 @@ struct SubtitleLayout: Sendable {
     ) {
         for draft in group.lines {
             let baselineY = top - draft.metrics.ascent
+            let color = color(for: draft.role)
             positioned.append(Line(
                 text: draft.text,
                 role: draft.role,
                 segmentID: draft.segmentID,
                 fontSize: draft.fontSize,
-                baseline: CGPoint(x: inset, y: baselineY)
+                baseline: CGPoint(x: inset, y: baselineY),
+                gray: color.gray,
+                opacity: color.opacity
             ))
             top -= draft.metrics.lineHeight
         }
