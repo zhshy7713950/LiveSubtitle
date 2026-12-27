@@ -3,6 +3,11 @@ import Testing
 @testable import LiveSubtitle
 
 struct SpeechServiceTests {
+    @Test func testSpeechContextWhenSupported() {
+        #expect(SpeechService.contextTerms(" F1， Red Bull,  ") == ["F1", "Red Bull"])
+        #expect(SpeechService.contextTerms(nil).isEmpty)
+    }
+
     @Test
     func testVolatileTimingEvents() async throws {
         let firstRange = audioRange(start: 0, end: 1_000)
@@ -389,7 +394,7 @@ private struct SpeechTestClock: MonotonicClock {
 
 private struct SpeechBackendFactoryStub: SpeechBackendFactory {
     let backend: any SpeechBackendDriving
-    func makeBackend() -> any SpeechBackendDriving { backend }
+    func makeBackend(terms: [String]) -> any SpeechBackendDriving { backend }
 }
 
 private actor SpeechBackendStub: SpeechBackendDriving {

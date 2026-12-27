@@ -38,7 +38,8 @@ final class FeaturePreferencesCoordinator {
                 targetLanguage: base.targetLanguage,
                 requestedMode: base.requestedMode,
                 selectedCloudProfileID: id,
-                display: base.display
+                display: base.display,
+                topicHint: base.topicHint
             )
             try await store.save(updated)
             return updated
@@ -50,7 +51,8 @@ final class FeaturePreferencesCoordinator {
         target: LanguageIdentifier,
         mode: RequestedMode,
         fallbackSelectedProfileID: UUID?,
-        display: DisplayPreferences
+        display: DisplayPreferences,
+        topicHint: String?
     ) async throws -> AppPreferences {
         try await withWriteLock {
             let stored = try await store.load()
@@ -60,7 +62,8 @@ final class FeaturePreferencesCoordinator {
                 targetLanguage: target,
                 requestedMode: mode,
                 selectedCloudProfileID: selectedProfileID,
-                display: display
+                display: display,
+                topicHint: topicHint
             )
             try await store.save(updated)
             return updated

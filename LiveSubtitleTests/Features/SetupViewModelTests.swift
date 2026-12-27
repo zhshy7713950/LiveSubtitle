@@ -296,6 +296,30 @@ private struct FeaturesHostChecks {
 }
 #else
 struct SetupViewModelTests {
+    @Test @MainActor func testHintLimit200() async {
+        let rig = FeatureTestRig()
+        let setup = rig.makeSetupViewModel()
+        await setup.load()
+        setup.updateTopicHint(String(repeating: "👩‍🚀", count: 201))
+        #expect(setup.topicHint.count == 200)
+        #expect(setup.hintTruncated)
+    }
+
+    @Test @MainActor func testHintAppliedNextSession() async throws {
+        let rig = FeatureTestRig()
+        let setup = rig.makeSetupViewModel()
+        await setup.load()
+        setup.updateTopicHint("F1")
+        setup.start()
+        try await featureEventually("missing session") { await rig.session.preparedConfigs.count == 1 }
+        setup.updateTopicHint("Mars")
+        #expect(await rig.session.preparedConfigs.first?.topicHint == "F1")
+        await setup.stop()
+        setup.start()
+        try await featureEventually("missing next session") { await rig.session.preparedConfigs.count == 2 }
+        #expect(await rig.session.preparedConfigs.last?.topicHint == "Mars")
+    }
+
     @Test @MainActor func defaultLanguagesResolveToRegionalCandidates() async throws { try await testDefaultLanguagesResolveToRegionalCandidates() }
     @Test @MainActor func languagePickerRetainsSelectionWhileCapabilitiesLoad() async throws { try await testLanguagePickerRetainsSelectionWhileCapabilitiesLoad() }
     @Test @MainActor func initialSetupAndResources() async throws { try await testInitialSetupAndResources() }

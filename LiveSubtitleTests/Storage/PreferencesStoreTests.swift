@@ -170,6 +170,22 @@ func task09ProfileRevisionAndDeletion() async throws {
 }
 
 #if !TASK09_HOST_CHECK
+@Test func testHintPersistsAndClears() async throws {
+    try await task09WithDefaults { suite, _ in
+        var prefs = task09Preferences()
+        let store = PreferencesStore(suiteName: suite)
+        try await store.save(prefs)
+        #expect(try await store.load()?.topicHint == nil)
+        prefs.topicHint = "F1"
+        try await store.save(prefs)
+        let reopened = PreferencesStore(suiteName: suite)
+        #expect(try await reopened.load()?.topicHint == "F1")
+        prefs.topicHint = nil
+        try await reopened.save(prefs)
+        #expect(try await store.load()?.topicHint == nil)
+    }
+}
+
 @Test func testPreferencesContainNoContentOrKey() async throws {
     try await task09PreferencesContainNoContentOrKey()
 }

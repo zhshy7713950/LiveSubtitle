@@ -30,10 +30,28 @@ struct SetupView: View {
                     }
                     .pickerStyle(.segmented)
                     if viewModel.requestedMode == .ai {
-                        Text("AI 模式只发送当前识别文字到你所配置的服务；语音识别和本地备用翻译仍在设备上。")
+                        Text("AI 仅在定稿后发送当前段、最多 \(RuntimePolicy.aiContextSegmentLimit) 段近期原文及 AI 译文（共 \(RuntimePolicy.aiContextCharacterLimit) 字以内）和可选主题。音频留在设备上。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                Section("主题与专有名词（可选）") {
+                    HStack {
+                        TextField("例如 F1，Verstappen，Red Bull", text: Binding(
+                            get: { viewModel.topicHint }, set: { viewModel.updateTopicHint($0) }
+                        ))
+                        .autocorrectionDisabled()
+                        if !viewModel.topicHint.isEmpty {
+                            Button("清空") { viewModel.updateTopicHint("") }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                    if viewModel.hintTruncated {
+                        Text("已截取前 \(RuntimePolicy.topicHintCharacterLimit) 个字").foregroundStyle(.orange)
+                    }
+                    Text("\(viewModel.topicHint.count)/\(RuntimePolicy.topicHintCharacterLimit) · 保存在本机，下次开始生效。AI 模式会发送给所选服务，请勿填写密钥或敏感信息。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
 
                 Section("本地资源") {

@@ -29,11 +29,11 @@ protocol SpeechBackendDriving: Sendable {
 }
 
 protocol SpeechBackendFactory: Sendable {
-    func makeBackend() -> any SpeechBackendDriving
+    func makeBackend(terms: [String]) -> any SpeechBackendDriving
 }
 
 struct SystemSpeechBackendFactory: SpeechBackendFactory {
-    func makeBackend() -> any SpeechBackendDriving { SystemSpeechBackend() }
+    func makeBackend(terms: [String]) -> any SpeechBackendDriving { SystemSpeechBackend(terms: terms) }
 }
 
 struct SpeechSystemClock: MonotonicClock {
@@ -52,6 +52,13 @@ struct SpeechSystemClock: MonotonicClock {
 }
 
 actor SpeechService: SpeechRecognizing {
+    static func contextTerms(_ hint: String?) -> [String] {
+        String((hint ?? "").prefix(RuntimePolicy.topicHintCharacterLimit))
+            .components(separatedBy: CharacterSet(charactersIn: ",，、;；"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     private let backendFactory: any SpeechBackendFactory
     private let clock: any MonotonicClock
     private var backend: (any SpeechBackendDriving)?
@@ -74,7 +81,7 @@ actor SpeechService: SpeechRecognizing {
     }
 
     func inputFormat(source: LanguageIdentifier) async throws -> AudioFormat {
-        try await backendFactory.makeBackend().inputFormat(source: source)
+        try await backendFactory.makeBackend(terms: []).inputFormat(source: source)
     }
 
     func start(
@@ -86,7 +93,7 @@ actor SpeechService: SpeechRecognizing {
         isStarting = true
         generation &+= 1
         let token = generation
-        let backend = backendFactory.makeBackend()
+        let backend = backendFactory.makeBackend(terms: Self.contextTerms(topicHint))
         let rawStream: AsyncStream<SpeechRawEvent>
         do {
             rawStream = try await backend.start(input: input, source: source)
@@ -474,6 +481,26 @@ struct SpeechRestartState {
 }
 
 private actor SystemSpeechBackend: SpeechBackendDriving {
+    private let terms: [String]
+
+    init(terms: [String]) { self.terms = terms }
+
+    private func makeAnalyzer() async throws -> SpeechAnalyzer {
+        let analyzer = SpeechAnalyzer(modules: modules)
+        if !terms.isEmpty {
+            let context = AnalysisContext()
+            context.contextualStrings[.general] = terms
+            do {
+                try await analyzer.setContext(context)
+            } catch {
+                // Optional vocabulary must not prevent on-device recognition.
+                try Task.checkCancellation()
+                return SpeechAnalyzer(modules: modules)
+            }
+        }
+        return analyzer
+    }
+
     private var transcriber: SpeechTranscriber?
     private var dictation: DictationTranscriber?
     private var analyzer: SpeechAnalyzer?
@@ -505,7 +532,7 @@ private actor SystemSpeechBackend: SpeechBackendDriving {
     ) async throws -> AsyncStream<SpeechRawEvent> {
         guard !isActive else { throw FailureCode.unavailable }
         let format = try await prepare(source: source)
-        let analyzer = SpeechAnalyzer(modules: modules)
+        let analyzer = try await makeAnalyzer()
         let channel = BoundedEventChannel<SpeechRawEvent>()
         self.analyzer = analyzer
         self.format = format
@@ -551,7 +578,7 @@ private actor SystemSpeechBackend: SpeechBackendDriving {
         dictation = nil
         do {
             let format = try await prepare(source: source)
-            let analyzer = SpeechAnalyzer(modules: modules)
+            let analyzer = try await makeAnalyzer()
             self.format = format
             self.analyzer = analyzer
             samplePosition = 0

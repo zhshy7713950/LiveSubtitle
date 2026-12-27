@@ -71,7 +71,8 @@ actor PreferencesStore: PreferencesStoring {
                 targetLanguage: preferences.targetLanguage,
                 requestedMode: preferences.requestedMode,
                 selectedCloudProfileID: nil,
-                display: preferences.display
+                display: preferences.display,
+                topicHint: preferences.topicHint
             )
             try persist(updated, forKey: Self.preferencesKey)
         }
@@ -110,6 +111,7 @@ actor PreferencesStore: PreferencesStoring {
         let target = preferences.targetLanguage.rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         return !source.isEmpty && !target.isEmpty
             && preferences.sourceLanguage != preferences.targetLanguage
+            && (preferences.topicHint?.count ?? 0) <= RuntimePolicy.topicHintCharacterLimit
             && RuntimePolicy.displayCountRange.contains(preferences.display.displayCount)
     }
 

@@ -107,6 +107,7 @@ final class SetupViewModel: ObservableObject {
                 targetLanguage = stored.targetLanguage
                 requestedMode = stored.requestedMode
                 display = stored.display
+                topicHint = stored.topicHint ?? ""
             }
             if let stored {
                 selectedCloudProfileID = stored.selectedCloudProfileID
@@ -190,6 +191,21 @@ final class SetupViewModel: ObservableObject {
         }
         displayOperationTail = operation
         await operation.value
+    }
+
+    @Published private(set) var topicHint = ""
+    @Published private(set) var hintTruncated = false
+
+    private var normalizedHint: String? {
+        let value = topicHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    func updateTopicHint(_ value: String) {
+        let line = value.components(separatedBy: .newlines).joined(separator: " ")
+        hintTruncated = line.count > RuntimePolicy.topicHintCharacterLimit
+        topicHint = String(line.prefix(RuntimePolicy.topicHintCharacterLimit))
+        Task { await persistPreferences() }
     }
 
     func start() {
@@ -388,7 +404,8 @@ final class SetupViewModel: ObservableObject {
             requestedMode: requestedMode,
             cloudProfileID: selectedCloudProfileID,
             displayCount: display.displayCount,
-            displayStyle: display.displayStyle
+            displayStyle: display.displayStyle,
+            topicHint: normalizedHint
         )
     }
 
@@ -399,7 +416,8 @@ final class SetupViewModel: ObservableObject {
                 target: targetLanguage,
                 mode: requestedMode,
                 fallbackSelectedProfileID: selectedCloudProfileID,
-                display: display
+                display: display,
+                topicHint: normalizedHint
             )
             selectedCloudProfileID = updated.selectedCloudProfileID
         } catch {
