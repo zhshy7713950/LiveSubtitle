@@ -348,6 +348,18 @@ func checkFallbackCandidateRevalidated() async throws {
 
 #if !TASK10_HOST_CHECK
 struct FallbackTests {
+    @Test func testFallbackStillWorksWithFinalOnly() async throws {
+        let rig = try await task10MakeRig()
+        let id = UUID()
+        await rig.scheduler.submit(task10Segment(id: id, stability: .provisional))
+        try await task10Eventually("draft missing") { await rig.local.receivedJobs.count == 1 }
+        await rig.scheduler.submit(task10Segment(id: id, revision: 1))
+        try await task10Eventually("final missing") { await rig.ai.receivedJobs.count == 1 }
+        await rig.ai.fail(await rig.ai.receivedJobs[0], reason: .server)
+        try await task10Eventually("fallback missing") { await task10Fallbacks(rig.collector.events).count == 1 }
+        await task10Stop(rig)
+    }
+
     @Test func testFallbackLocksAndEpochAcknowledgement() async throws {
         try await checkFallbackLocksAndEpochAcknowledgement()
     }
@@ -404,12 +416,12 @@ struct StaleSchedulingFailureTests {
         try await task10Eventually("failure missing") { await task10Failed(rig.collector.events).count == 1 }
         rig.clock.advance(toMilliseconds: 800)
         await rig.scheduler.submit(task10Segment(id: segment.segmentID, revision: 1))
-        try await task10Eventually("revision stranded after stale failure") { await rig.ai.receivedJobs.count == 2 }
-        await rig.ai.succeed(await rig.ai.receivedJobs[1])
+        try await task10Eventually("revision stranded after stale failure") { await rig.local.receivedJobs.count == 1 }
+        await rig.local.succeed(await rig.local.receivedJobs[0])
         rig.clock.advance(toMilliseconds: 1_600)
         await rig.scheduler.submit(task10Segment(id: segment.segmentID, revision: 2))
-        try await task10Eventually("budget was reset while rejecting failure") { await rig.local.receivedJobs.count == 1 }
-        #expect(await rig.ai.receivedJobs.count == 2)
+        try await task10Eventually("budget was reset while rejecting failure") { await rig.local.receivedJobs.count == 2 }
+        #expect(await rig.ai.receivedJobs.count == 1)
         await task10Stop(rig)
     }
 }

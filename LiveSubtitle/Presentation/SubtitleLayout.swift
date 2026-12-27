@@ -31,8 +31,16 @@ struct SubtitleLayoutInput: Equatable, Sendable {
         segments = snapshot.segments.map { segment in
             let translation: String?
             switch segment.translationState {
-            case .translated(let text, _, _): translation = text
-            case .updating(let previousText, _): translation = previousText
+            case .translated(let text, let isFinal, let provider):
+                if snapshot.effectiveMode == .local || provider == .ai {
+                    translation = text
+                } else if segment.stability == .final && isFinal {
+                    translation = "本地 · " + text
+                } else {
+                    translation = "更新中 · " + text
+                }
+            case .updating(let previousText, _):
+                translation = previousText.map { snapshot.effectiveMode == .local ? $0 : "更新中 · " + $0 }
             case .pending, .failed: translation = nil
             }
             return Segment(

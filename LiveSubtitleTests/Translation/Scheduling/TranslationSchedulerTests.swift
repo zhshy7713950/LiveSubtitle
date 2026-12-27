@@ -451,6 +451,9 @@ func checkStaleErrorAndCancellationDoNotFallback() async throws {
     try await task10Eventually("current AI revision did not start") { await rig.ai.receivedJobs.count == 2 }
     let current = await rig.ai.receivedJobs[1]
     await rig.scheduler.submit(task10Segment(id: segment.segmentID, revision: 2))
+    let next = task10Segment()
+    await rig.scheduler.retainOnly(segmentIDs: [segment.segmentID, next.segmentID])
+    await rig.scheduler.submit(next)
     rig.clock.advance(toMilliseconds: 800)
     try await task10Eventually("replacement AI revision did not start") { await rig.ai.receivedJobs.count == 3 }
     let replacement = await rig.ai.receivedJobs[2]
@@ -499,37 +502,21 @@ func checkQueueOverflowAtDeadline() async throws {
 func checkRevisionBudget() async throws {
     let rig = try await task10MakeRig()
     let id = UUID()
-    await rig.scheduler.submit(task10Segment(id: id, revision: 0))
-    try await task10Eventually("first provisional did not start") { await rig.ai.receivedJobs.count == 1 }
+    await rig.scheduler.submit(task10Segment(id: id, revision: 0, stability: .provisional))
+    try await task10Eventually("draft missing") { await rig.local.receivedJobs.count == 1 }
+    try task10Require(await rig.ai.receivedJobs.isEmpty, "draft sent to AI")
+    await rig.local.succeed(await rig.local.receivedJobs[0])
+    try await task10Eventually("draft missing") { await task10Translations(rig.collector.events).count == 1 }
+    await rig.scheduler.submit(task10Segment(id: id, revision: 2))
+    try await task10Eventually("final missing") { await rig.ai.receivedJobs.count == 1 }
     await rig.ai.succeed(await rig.ai.receivedJobs[0])
-
-    rig.clock.advance(toMilliseconds: 100)
-    await rig.scheduler.submit(task10Segment(id: id, revision: 1))
-    await task10Flush()
-    try task10Require(await rig.ai.receivedJobs.count == 1, "same-segment revision ignored the 800 ms interval")
-    rig.clock.advance(toMilliseconds: 799)
-    await task10Flush()
-    try task10Require(await rig.ai.receivedJobs.count == 1, "throttled revision started before the boundary")
-    rig.clock.advance(toMilliseconds: 800)
-    try await task10Eventually("second provisional did not start at 800 ms") { await rig.ai.receivedJobs.count == 2 }
-    await rig.ai.succeed(await rig.ai.receivedJobs[1])
-
-    rig.clock.advance(toMilliseconds: 1_600)
-    await rig.scheduler.submit(task10Segment(id: id, revision: 2, stability: .final))
-    try await task10Eventually("allowed final did not start") { await rig.ai.receivedJobs.count == 3 }
-    await rig.ai.succeed(await rig.ai.receivedJobs[2])
-    let aiJobs = await rig.ai.receivedJobs
-    try task10Require(aiJobs.map(\.stability).count == 3, "unexpected AI request count")
-    try task10Require({
-        if case .provisional = aiJobs[0].stability, case .provisional = aiJobs[1].stability,
-           case .final = aiJobs[2].stability { return true }
-        return false
-    }(), "AI budget did not preserve two provisional plus one final")
+    try await task10Eventually("AI replacement missing") { await task10Translations(rig.collector.events).last?.update.provider == .ai }
 
     rig.clock.advance(toMilliseconds: 2_400)
     await rig.scheduler.submit(task10Segment(id: id, revision: 3, stability: .final))
-    try await task10Eventually("budget-exhausted revision did not use local") { await rig.local.receivedJobs.count == 1 }
-    let localJob = await rig.local.receivedJobs[0]
+    try await task10Eventually("budget-exhausted revision did not use local") { await rig.local.receivedJobs.count == 2 }
+    try task10Require(await rig.ai.receivedJobs.count == 1, "repeated AI final")
+    let localJob = await rig.local.receivedJobs[1]
     try task10Require(localJob.segmentID == id && localJob.sourceRevision == 3 && localJob.cloudProfile == nil,
                       "single-segment local fallback retained an AI target")
     await rig.local.succeed(localJob, text: "local revision")
@@ -544,7 +531,7 @@ func checkRevisionBudget() async throws {
 
     rig.clock.advance(toMilliseconds: 3_200)
     await rig.scheduler.submit(task10Segment())
-    try await task10Eventually("a new segment did not remain in AI mode") { await rig.ai.receivedJobs.count == 4 }
+    try await task10Eventually("a new segment did not remain in AI mode") { await rig.ai.receivedJobs.count == 2 }
     await task10Stop(rig)
 }
 
@@ -592,12 +579,20 @@ private struct Task10HostChecks {
 struct TranslationSchedulerTests {
     @Test func diagnosticsReflectQueueMutationsSynchronously() async throws { try await checkDiagnosticsReflectQueueMutationsSynchronously() }
     @Test func diagnosticsReportClearedQueueForModeAndFailure() async throws { try await checkDiagnosticsReportClearedQueueForModeAndFailure() }
+    @Test func testProvisionalNeverCallsAI() async throws {
+        let rig = try await task10MakeRig()
+        await rig.scheduler.submit(task10Segment(stability: .provisional))
+        try await task10Eventually("missing local draft") { await rig.local.receivedJobs.count == 1 }
+        #expect(await rig.ai.receivedJobs.isEmpty)
+        await task10Stop(rig)
+    }
+
     @Test func testConcurrencyAndQueueBounds() async throws { try await checkConcurrencyAndQueueBounds() }
     @Test func testDeadlineIncludesQueueTime() async throws { try await checkDeadlineIncludesQueueTime() }
     @Test func testStaleErrorAndCancellationDoNotFallback() async throws {
         try await checkStaleErrorAndCancellationDoNotFallback()
     }
-    @Test func testRevisionBudget() async throws { try await checkRevisionBudget() }
+    @Test func testFinalCallsAIOnceAndReplacesDraft() async throws { try await checkRevisionBudget() }
     @Test func testClockDeadlineRace() async throws { try await checkClockDeadlineRace() }
     @Test func testQueueOverflowAtDeadline() async throws { try await checkQueueOverflowAtDeadline() }
 }

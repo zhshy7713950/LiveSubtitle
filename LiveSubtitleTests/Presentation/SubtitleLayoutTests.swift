@@ -567,6 +567,21 @@ private struct Task11HostChecks {
 }
 #else
 struct SubtitleLayoutTests {
+    @Test func testLocalBadgeOnlyWhenFinalTextIsLocal() {
+        let base = task11Segment(source: "A", translation: nil)
+        func label(_ stability: CaptionStability, _ provider: TranslationProvider) -> String? {
+            let segment = CaptionSegment(segmentID: base.segmentID, utteranceID: base.utteranceID,
+                audioRange: base.audioRange, sourceRevision: 1, sourceText: "A", stability: stability,
+                translationState: .translated(text: "甲", isFinal: true, provider: provider))
+            let snapshot = SubtitleSnapshot(identity: task11Identity(), segments: [segment], displayCount: 1,
+                displayStyle: .bilingual, effectiveMode: .ai, status: .listening)
+            return SubtitleLayoutInput(snapshot: snapshot).segments.first?.translationText
+        }
+        #expect(label(.provisional, .local) == "更新中 · 甲")
+        #expect(label(.final, .local) == "本地 · 甲")
+        #expect(label(.final, .ai) == "甲")
+    }
+
     @Test func testPiPTextKeepsReadableProportions() throws { try checkPiPTextKeepsReadableProportions() }
     @Test func testNewestReadableLinesWin() throws { try checkNewestReadableLinesWin() }
     @Test func testLayoutHandlesEmptyNewlinesAndZeroSize() throws { try checkLayoutHandlesEmptyNewlinesAndZeroSize() }
