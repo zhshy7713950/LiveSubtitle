@@ -358,14 +358,14 @@ private func checkLongFinalIsSplitBelowSourceLimit() async throws {
                                                isFinal: true, receivedAt: task06Instant(0))))
     var lengths: [Int] = []
     var stabilities: [CaptionStability] = []
-    for _ in 0..<4 {
+    for _ in 0..<3 {
         guard case .upsert(let segment)? = await iterator.next() else {
-            throw Task06CheckFailure(message: "250-character final did not split into four short segments")
+            throw Task06CheckFailure(message: "250-character final did not split into bounded short segments")
         }
         lengths.append(segment.sourceText.count)
         stabilities.append(segment.stability)
     }
-    try task06Require(lengths == [80, 80, 80, 10], "long final remainder must be split repeatedly, not emitted as 170 characters")
+    try task06Require(lengths == [80, 80, 90], "long final should avoid a tiny tail while staying below the source limit")
     try task06Require(lengths.allSatisfy { $0 <= RuntimePolicy.sourceCharacterLimit }, "a segment exceeded the source limit")
     try task06Require(stabilities.allSatisfy { $0 == .final },
                       "every chunk split from a final result must retain final stability")
@@ -428,6 +428,350 @@ private func checkLongFinalAfterClosedProvisionalIsSplitAndConfirmed() async thr
     continuation.finish()
 }
 
+private func checkFinalContinuationConfirmsPreviewedSegment() async throws {
+    let clock = Task06Clock()
+    let segmenter = CaptionSegmenter(clock: clock)
+    let (input, continuation) = AsyncStream<SpeechEvent>.makeStream(bufferingPolicy: .bufferingNewest(8))
+    let output = await segmenter.start(input: input)
+    var iterator = output.makeAsyncIterator()
+    let id = UUID()
+
+    continuation.yield(.transcript(task06Event(utteranceID: id, text: "First part",
+                                               range: task06Range(0, 1_000), receivedAt: task06Instant(0))))
+    await task06Flush()
+    clock.advance(toMilliseconds: 450)
+    guard case .upsert(let preview)? = await iterator.next(),
+          preview.sourceText == "First part", preview.stability == .provisional else {
+        throw Task06CheckFailure(message: "pause preview did not emit the first part as provisional")
+    }
+
+    clock.advance(toMilliseconds: 500)
+    continuation.yield(.transcript(task06Event(utteranceID: id, revision: 1, text: "Second part",
+                                               range: task06Range(1_500, 2_500), isFinal: true,
+                                               receivedAt: task06Instant(500))))
+    guard case .upsert(let firstFinal)? = await iterator.next(),
+          firstFinal.sourceText == "First part", firstFinal.stability == .final,
+          firstFinal.segmentID == preview.segmentID else {
+        throw Task06CheckFailure(message: "final continuation replaced or dropped the previewed first part")
+    }
+    guard case .upsert(let secondFinal)? = await iterator.next(),
+          secondFinal.sourceText == "Second part", secondFinal.stability == .final,
+          secondFinal.segmentID != preview.segmentID else {
+        throw Task06CheckFailure(message: "final continuation did not emit the later part as a separate final segment")
+    }
+    await segmenter.reset()
+    continuation.finish()
+}
+
+private func checkCoarseFinalSpansReuseClosedProvisionalBoundaries() async throws {
+    let segmenter = CaptionSegmenter(clock: Task06Clock())
+    let (input, continuation) = AsyncStream<SpeechEvent>.makeStream(bufferingPolicy: .bufferingNewest(8))
+    let output = await segmenter.start(input: input)
+    var iterator = output.makeAsyncIterator()
+    let id = UUID()
+    let text = String(repeating: "x", count: 160)
+    let range = task06Range(0, 16_000)
+    let provisionalSpans = [
+        TranscriptSpan(characterRange: 0..<80, audioRange: task06Range(0, 8_000)),
+        TranscriptSpan(characterRange: 80..<160, audioRange: task06Range(8_000, 16_000))
+    ]
+    let finalSpans = [
+        TranscriptSpan(characterRange: 0..<70, audioRange: task06Range(0, 7_000)),
+        TranscriptSpan(characterRange: 70..<160, audioRange: task06Range(7_000, 16_000))
+    ]
+
+    continuation.yield(.transcript(task06Event(utteranceID: id, text: text, range: range,
+                                               spans: provisionalSpans, receivedAt: task06Instant(0))))
+    await task06Flush()
+    var provisionalIDs: [UUID] = []
+    for _ in 0..<2 {
+        guard case .upsert(let provisional)? = await iterator.next(),
+              provisional.stability == .provisional else {
+            throw Task06CheckFailure(message: "fixture did not emit two provisional chunks")
+        }
+        provisionalIDs.append(provisional.segmentID)
+    }
+
+    continuation.yield(.transcript(task06Event(utteranceID: id, revision: 1, text: text, range: range,
+                                               spans: finalSpans, isFinal: true, receivedAt: task06Instant(100))))
+    var finals: [CaptionSegment] = []
+    for _ in 0..<2 {
+        guard case .upsert(let final)? = await iterator.next(), final.stability == .final else {
+            throw Task06CheckFailure(message: "coarse final spans discarded or failed to confirm provisional chunks")
+        }
+        finals.append(final)
+    }
+    try task06Require(finals.map(\.sourceText).joined() == text,
+                      "coarse final spans lost text while confirming provisional chunks")
+    try task06Require(finals.map(\.segmentID) == provisionalIDs,
+                      "coarse final spans should reuse the known provisional boundaries and identities")
+    await segmenter.reset()
+    continuation.finish()
+}
+
+private func checkFinalContinuationConfirmsClosedProvisionalChunk() async throws {
+    let segmenter = CaptionSegmenter(clock: Task06Clock())
+    let (input, continuation) = AsyncStream<SpeechEvent>.makeStream(bufferingPolicy: .bufferingNewest(8))
+    let output = await segmenter.start(input: input)
+    var iterator = output.makeAsyncIterator()
+    let id = UUID()
+    let firstText = String(repeating: "x", count: 80)
+    let fullText = firstText + String(repeating: "y", count: 20)
+    let spans = [
+        TranscriptSpan(characterRange: 0..<80, audioRange: task06Range(0, 8_000)),
+        TranscriptSpan(characterRange: 80..<100, audioRange: task06Range(8_000, 10_000))
+    ]
+
+    continuation.yield(.transcript(task06Event(utteranceID: id, text: fullText,
+                                               range: task06Range(0, 10_000), spans: spans,
+                                               receivedAt: task06Instant(0))))
+    await task06Flush()
+    guard case .upsert(let provisional)? = await iterator.next(),
+          provisional.sourceText == firstText, provisional.stability == .provisional else {
+        throw Task06CheckFailure(message: "fixture did not emit the first closed provisional chunk")
+    }
+
+    continuation.yield(.transcript(task06Event(utteranceID: id, revision: 1, text: "Tail",
+                                               range: task06Range(8_000, 10_000), isFinal: true,
+                                               receivedAt: task06Instant(100))))
+    guard case .upsert(let firstFinal)? = await iterator.next(),
+          firstFinal.sourceText == firstText, firstFinal.stability == .final,
+          firstFinal.segmentID == provisional.segmentID else {
+        throw Task06CheckFailure(message: "final continuation removed the adjacent closed provisional")
+    }
+    guard case .upsert(let tailFinal)? = await iterator.next(),
+          tailFinal.sourceText == "Tail", tailFinal.stability == .final,
+          tailFinal.segmentID != provisional.segmentID else {
+        throw Task06CheckFailure(message: "final continuation did not emit its own tail segment")
+    }
+    await segmenter.reset()
+    continuation.finish()
+}
+
+private func checkEmptyFinalConfirmsExistingProvisional() async throws {
+    let clock = Task06Clock()
+    let segmenter = CaptionSegmenter(clock: clock)
+    let (input, continuation) = AsyncStream<SpeechEvent>.makeStream(bufferingPolicy: .bufferingNewest(8))
+    let output = await segmenter.start(input: input)
+    var iterator = output.makeAsyncIterator()
+    let id = UUID()
+
+    continuation.yield(.transcript(task06Event(utteranceID: id, text: "First part",
+                                               range: task06Range(0, 1_000), receivedAt: task06Instant(0))))
+    await task06Flush()
+    clock.advance(toMilliseconds: 450)
+    guard case .upsert(let provisional)? = await iterator.next(),
+          provisional.stability == .provisional else {
+        throw Task06CheckFailure(message: "fixture did not emit the provisional before an empty final")
+    }
+
+    continuation.yield(.transcript(task06Event(utteranceID: id, revision: 1, text: "",
+                                               range: task06Range(0, 1_000), isFinal: true,
+                                               receivedAt: task06Instant(500))))
+    guard case .upsert(let final)? = await iterator.next(),
+          final.sourceText == "First part", final.stability == .final,
+          final.segmentID == provisional.segmentID else {
+        throw Task06CheckFailure(message: "empty final removed the existing provisional instead of confirming it")
+    }
+    await segmenter.reset()
+    continuation.finish()
+}
+
+private func checkUtteranceChangeConfirmsOldProvisional() async throws {
+    let clock = Task06Clock()
+    let segmenter = CaptionSegmenter(clock: clock)
+    let (input, continuation) = AsyncStream<SpeechEvent>.makeStream(bufferingPolicy: .bufferingNewest(8))
+    let output = await segmenter.start(input: input)
+    var iterator = output.makeAsyncIterator()
+    let firstID = UUID()
+    let secondID = UUID()
+
+    continuation.yield(.transcript(task06Event(utteranceID: firstID, text: "First part",
+                                               range: task06Range(0, 1_000), receivedAt: task06Instant(0))))
+    await task06Flush()
+    clock.advance(toMilliseconds: 450)
+    guard case .upsert(let preview)? = await iterator.next(),
+          preview.stability == .provisional else {
+        throw Task06CheckFailure(message: "fixture did not emit the old utterance preview")
+    }
+
+    continuation.yield(.transcript(task06Event(utteranceID: secondID, text: "Second part",
+                                               range: task06Range(2_000, 3_000), receivedAt: task06Instant(500))))
+    clock.advance(toMilliseconds: 950)
+    await task06Flush()
+    guard case .upsert(let firstFinal)? = await iterator.next(),
+          firstFinal.sourceText == "First part", firstFinal.stability == .final,
+          firstFinal.segmentID == preview.segmentID else {
+        throw Task06CheckFailure(message: "utterance change left the old provisional unconfirmed")
+    }
+    guard case .upsert(let secondDraft)? = await iterator.next(),
+          secondDraft.sourceText == "Second part", secondDraft.stability == .provisional,
+          secondDraft.segmentID != preview.segmentID else {
+        throw Task06CheckFailure(message: "utterance change did not start a separate new draft")
+    }
+    await segmenter.reset()
+    continuation.finish()
+}
+
+private func checkLongFinalUsesSafeSpanBoundary() async throws {
+    let segmenter = CaptionSegmenter(clock: Task06Clock())
+    let (input, continuation) = AsyncStream<SpeechEvent>.makeStream(bufferingPolicy: .bufferingNewest(8))
+    let output = await segmenter.start(input: input)
+    var iterator = output.makeAsyncIterator()
+    let text = String(repeating: "x", count: 160)
+    let spans = [
+        TranscriptSpan(characterRange: 0..<70, audioRange: task06Range(0, 7_000)),
+        TranscriptSpan(characterRange: 70..<160, audioRange: task06Range(7_000, 16_000))
+    ]
+
+    continuation.yield(.transcript(task06Event(text: text, range: task06Range(0, 16_000),
+                                               spans: spans, isFinal: true, receivedAt: task06Instant(0))))
+    var finals: [CaptionSegment] = []
+    while finals.count < 2 {
+        guard case .upsert(let final)? = await iterator.next(), final.stability == .final else {
+            throw Task06CheckFailure(message: "long final with a safe coarse span boundary was not split")
+        }
+        finals.append(final)
+    }
+    try task06Require(finals.map(\.sourceText).joined() == text,
+                      "safe span-boundary splitting lost or duplicated long final text")
+    try task06Require(finals.allSatisfy { $0.sourceText.count <= RuntimePolicy.sourceCharacterLimit },
+                      "safe span-boundary splitting exceeded the source limit")
+    await segmenter.reset()
+    continuation.finish()
+}
+
+private func checkCoarseLongFinalTailIsSplitInsteadOfDiscontinued() async throws {
+    let segmenter = CaptionSegmenter(clock: Task06Clock())
+    let (input, continuation) = AsyncStream<SpeechEvent>.makeStream(bufferingPolicy: .bufferingNewest(8))
+    let output = await segmenter.start(input: input)
+    var iterator = output.makeAsyncIterator()
+    let firstText = String(repeating: "x", count: 80)
+    let longText = String(repeating: "x", count: 250)
+
+    continuation.yield(.transcript(task06Event(text: firstText, range: task06Range(0, 8_000),
+                                               receivedAt: task06Instant(0))))
+    await task06Flush()
+    guard case .upsert(let provisional)? = await iterator.next(),
+          provisional.stability == .provisional else {
+        throw Task06CheckFailure(message: "fixture did not emit the first provisional before an unmappable final")
+    }
+
+    continuation.yield(.transcript(task06Event(utteranceID: provisional.utteranceID, revision: 1,
+                                               text: longText, range: task06Range(0, 25_000),
+                                               spans: [TranscriptSpan(characterRange: 0..<250,
+                                                                      audioRange: task06Range(0, 25_000))],
+                                               isFinal: true, receivedAt: task06Instant(100))))
+    var finals: [CaptionSegment] = []
+    for _ in 0..<3 {
+        guard case .upsert(let final)? = await iterator.next(),
+              final.stability == .final else {
+            throw Task06CheckFailure(message: "coarse long final tail requested discontinuity instead of preserving text")
+        }
+        finals.append(final)
+    }
+    try task06Require(finals[0].sourceText == firstText && finals[0].segmentID == provisional.segmentID,
+                      "the confirmed provisional lost its identity while the tail was split")
+    try task06Require(finals.map(\.sourceText).joined() == longText,
+                      "splitting the coarse long final tail lost or duplicated text")
+    await segmenter.reset()
+    continuation.finish()
+}
+
+private func checkCoarseLongFinalIsSplitWithoutLoss() async throws {
+    let segmenter = CaptionSegmenter(clock: Task06Clock())
+    let (input, continuation) = AsyncStream<SpeechEvent>.makeStream(bufferingPolicy: .bufferingNewest(8))
+    let output = await segmenter.start(input: input)
+    var iterator = output.makeAsyncIterator()
+    let text = String(repeating: "x", count: 250)
+    let range = task06Range(0, 25_000)
+
+    continuation.yield(.transcript(task06Event(
+        text: text,
+        range: range,
+        spans: [TranscriptSpan(characterRange: 0..<250, audioRange: range)],
+        isFinal: true,
+        receivedAt: task06Instant(0)
+    )))
+    var finals: [CaptionSegment] = []
+    for _ in 0..<3 {
+        guard case .upsert(let final)? = await iterator.next(),
+              final.stability == .final else {
+            throw Task06CheckFailure(message: "a coarse long final was dropped instead of split")
+        }
+        finals.append(final)
+    }
+    try task06Require(finals.map(\.sourceText).joined() == text,
+                      "splitting a coarse long final lost or duplicated text")
+    try task06Require(finals.allSatisfy { $0.sourceText.count <= RuntimePolicy.sourceCharacterLimit },
+                      "a coarse long final chunk exceeded the source limit")
+    for pair in zip(finals, finals.dropFirst()) {
+        try task06Require(
+            captionCompare(pair.0.audioRange.end, pair.1.audioRange.start) != .descending,
+            "coarse long final chunks overlapped or reversed source-time order"
+        )
+    }
+    await segmenter.reset()
+    continuation.finish()
+}
+
+private func checkCoarseLongStreamingKeepsEveryFinalChunk() async throws {
+    let clock = Task06Clock()
+    let segmenter = CaptionSegmenter(clock: clock)
+    let store = CaptionStore()
+    let identity = task06Identity()
+    await store.begin(identity: identity, display: DisplayPreferences(displayCount: 3, displayStyle: .bilingual))
+    let (input, continuation) = AsyncStream<SpeechEvent>.makeStream(bufferingPolicy: .bufferingNewest(8))
+    let output = await segmenter.start(input: input)
+    var iterator = output.makeAsyncIterator()
+    let utteranceID = UUID()
+    let text = String(repeating: "y", count: 250)
+    let range = task06Range(0, 25_000)
+    let spans = [TranscriptSpan(characterRange: 0..<250, audioRange: range)]
+
+    continuation.yield(.transcript(task06Event(
+        utteranceID: utteranceID,
+        text: text,
+        range: range,
+        spans: spans,
+        receivedAt: task06Instant(0)
+    )))
+    await task06Flush()
+    guard case .upsert(let preview)? = await iterator.next() else {
+        throw Task06CheckFailure(message: "coarse long streaming requested discontinuity instead of previewing text")
+    }
+    try task06Require(!preview.sourceText.isEmpty, "the coarse long streaming preview was empty")
+    await store.upsert(preview)
+
+    continuation.yield(.transcript(task06Event(
+        utteranceID: utteranceID,
+        revision: 1,
+        text: text,
+        range: range,
+        spans: spans,
+        isFinal: true,
+        receivedAt: task06Instant(100)
+    )))
+    var finals: [CaptionSegment] = []
+    for _ in 0..<3 {
+        guard case .upsert(let final)? = await iterator.next(),
+              final.stability == .final else {
+            throw Task06CheckFailure(message: "coarse long final did not confirm every chunk")
+        }
+        finals.append(final)
+        await store.upsert(final)
+    }
+    try task06Require(finals.map(\.sourceText).joined() == text,
+                      "coarse streaming lost text while confirming the long utterance")
+    let snapshot = try await task06Value(store.snapshot(mode: .ai, status: .listening))
+    try task06Require(snapshot.segments.map(\.sourceText).joined() == text,
+                      "the caption store dropped a coarse long final chunk")
+    try task06Require(snapshot.segments.allSatisfy { $0.stability == .final },
+                      "the caption store retained an unconfirmed long chunk")
+    await segmenter.reset()
+    continuation.finish()
+}
+
 private func checkStableGrowingPrefixRestartsAge() async throws {
     let clock = Task06Clock()
     let segmenter = CaptionSegmenter(clock: clock)
@@ -471,7 +815,7 @@ private func checkStablePrefixPreservesLeadingWhitespace() async throws {
     continuation.finish()
 }
 
-private func checkCoarseCharacterSplitRequestsDiscontinuity() async throws {
+private func checkCoarseCharacterSplitKeepsPreviewWithoutConsuming() async throws {
     let segmenter = CaptionSegmenter(clock: Task06Clock())
     let (input, continuation) = AsyncStream<SpeechEvent>.makeStream(bufferingPolicy: .bufferingNewest(8))
     let output = await segmenter.start(input: input)
@@ -480,10 +824,12 @@ private func checkCoarseCharacterSplitRequestsDiscontinuity() async throws {
     continuation.yield(.transcript(task06Event(text: text, range: task06Range(0, 8_100),
                                                spans: [TranscriptSpan(characterRange: 0..<81, audioRange: task06Range(0, 8_100))],
                                                receivedAt: task06Instant(0))))
-    let event = await iterator.next()
-    guard case .discontinuity = event else {
-        throw Task06CheckFailure(message: "a character split through a coarse span must not consume the whole remainder")
+    guard case .upsert(let preview)? = await iterator.next(),
+          preview.stability == .provisional else {
+        throw Task06CheckFailure(message: "a character split through a coarse span dropped the preview instead of keeping it revisable")
     }
+    try task06Require(preview.sourceText == text,
+                      "the coarse-span preview consumed only part of the text")
     await segmenter.reset()
     continuation.finish()
 }
@@ -579,9 +925,18 @@ func runCaptionSegmenterChecks() async throws {
     try await checkFinalCoordinatesClosedProvisional()
     try await checkLongFinalIsSplitBelowSourceLimit()
     try await checkLongFinalAfterClosedProvisionalIsSplitAndConfirmed()
+    try await checkFinalContinuationConfirmsPreviewedSegment()
+    try await checkCoarseFinalSpansReuseClosedProvisionalBoundaries()
+    try await checkFinalContinuationConfirmsClosedProvisionalChunk()
+    try await checkEmptyFinalConfirmsExistingProvisional()
+    try await checkUtteranceChangeConfirmsOldProvisional()
+    try await checkLongFinalUsesSafeSpanBoundary()
+    try await checkCoarseLongFinalTailIsSplitInsteadOfDiscontinued()
+    try await checkCoarseLongFinalIsSplitWithoutLoss()
+    try await checkCoarseLongStreamingKeepsEveryFinalChunk()
     try await checkStableGrowingPrefixRestartsAge()
     try await checkStablePrefixPreservesLeadingWhitespace()
-    try await checkCoarseCharacterSplitRequestsDiscontinuity()
+    try await checkCoarseCharacterSplitKeepsPreviewWithoutConsuming()
     try await checkResetDuringBackpressureIsolatesNewGeneration()
     try await checkNormalizerDiscontinuityClearsClosedSegments()
 }
@@ -599,9 +954,38 @@ struct CaptionSegmenterTests {
     @Test func testLongFinalAfterClosedProvisionalIsSplitAndConfirmed() async throws {
         try await checkLongFinalAfterClosedProvisionalIsSplitAndConfirmed()
     }
+    @Test func testFinalContinuationConfirmsPreviewedSegment() async throws {
+        try await checkFinalContinuationConfirmsPreviewedSegment()
+    }
+    @Test func testCoarseFinalSpansReuseClosedProvisionalBoundaries() async throws {
+        try await checkCoarseFinalSpansReuseClosedProvisionalBoundaries()
+    }
+    @Test func testFinalContinuationConfirmsClosedProvisionalChunk() async throws {
+        try await checkFinalContinuationConfirmsClosedProvisionalChunk()
+    }
+    @Test func testEmptyFinalConfirmsExistingProvisional() async throws {
+        try await checkEmptyFinalConfirmsExistingProvisional()
+    }
+    @Test func testUtteranceChangeConfirmsOldProvisional() async throws {
+        try await checkUtteranceChangeConfirmsOldProvisional()
+    }
+    @Test func testLongFinalUsesSafeSpanBoundary() async throws {
+        try await checkLongFinalUsesSafeSpanBoundary()
+    }
+    @Test func testCoarseLongFinalTailIsSplitInsteadOfDiscontinued() async throws {
+        try await checkCoarseLongFinalTailIsSplitInsteadOfDiscontinued()
+    }
+    @Test func testCoarseLongFinalIsSplitWithoutLoss() async throws {
+        try await checkCoarseLongFinalIsSplitWithoutLoss()
+    }
+    @Test func testCoarseLongStreamingKeepsEveryFinalChunk() async throws {
+        try await checkCoarseLongStreamingKeepsEveryFinalChunk()
+    }
     @Test func testStableGrowingPrefixRestartsAge() async throws { try await checkStableGrowingPrefixRestartsAge() }
     @Test func testStablePrefixPreservesLeadingWhitespace() async throws { try await checkStablePrefixPreservesLeadingWhitespace() }
-    @Test func testCoarseCharacterSplitRequestsDiscontinuity() async throws { try await checkCoarseCharacterSplitRequestsDiscontinuity() }
+    @Test func testCoarseCharacterSplitKeepsPreviewWithoutConsuming() async throws {
+        try await checkCoarseCharacterSplitKeepsPreviewWithoutConsuming()
+    }
     @Test func testResetDuringBackpressureIsolatesNewGeneration() async throws { try await checkResetDuringBackpressureIsolatesNewGeneration() }
     @Test func testNormalizerDiscontinuityClearsClosedSegments() async throws { try await checkNormalizerDiscontinuityClearsClosedSegments() }
 }

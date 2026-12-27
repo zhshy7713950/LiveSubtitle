@@ -279,15 +279,15 @@ struct SubtitleLayout: Equatable, Sendable {
         }
         let primaryEntry = committed.last
         let primaryIndex = primaryEntry?.offset
-        let draftEntry = input.segments.enumerated().reversed().first {
-            $0.offset > (primaryIndex ?? -1) && $0.element.kind == .draft
+        let draftEntries = input.segments.compactMap { segment -> (segment: SubtitleLayoutInput.Segment, text: String)? in
+            guard segment.kind == .draft else { return nil }
+            let text = segment.translationText ?? (input.translationOnly ? nil : segment.sourceText)
+            guard let text, !text.isEmpty else { return nil }
+            return (segment, text)
         }
         let primary = primaryEntry?.element
-        let draft = draftEntry?.element
-        let draftText = draft?.translationText ?? (input.translationOnly ? nil : draft?.sourceText)
-        let hasDisplayedDraft = draftText.map { !$0.isEmpty } ?? false
 
-        let reservedSegmentCount = (primary == nil ? 0 : 1) + (hasDisplayedDraft ? 1 : 0)
+        let reservedSegmentCount = (primary == nil ? 0 : 1) + draftEntries.count
         let historyLimit = max(0, displayCount - reservedSegmentCount)
         let historyCandidates = committed
             .filter { $0.offset < (primaryIndex ?? 0) }
@@ -413,22 +413,29 @@ struct SubtitleLayout: Equatable, Sendable {
             )
         }
 
-        if let draft, let draftText, !draftText.isEmpty {
-            let availableDraftLines = max(
-                0,
-                Int(((draftTop - bottomSafeY) / draftMetrics.lineHeight).rounded(.down))
+        let availableDraftLines = max(
+            0,
+            Int(((draftTop - bottomSafeY) / draftMetrics.lineHeight).rounded(.down))
+        )
+        let visibleDraftEntries = Self.selectVisibleDrafts(
+            draftEntries,
+            capacity: availableDraftLines
+        )
+        if !visibleDraftEntries.isEmpty {
+            let lineLimits = Self.draftLineLimits(
+                count: visibleDraftEntries.count,
+                availableLines: availableDraftLines
             )
-            let draftLineLimit = min(3, availableDraftLines)
-            if draftLineLimit > 0 {
+            var draftTopCursor = draftTop
+            for (entry, lineLimit) in zip(visibleDraftEntries, lineLimits) {
                 let draftGroup = DraftGroup(lines: Self.wrap(
-                    text: draftText,
+                    text: entry.text,
                     role: .draft,
-                    segmentID: draft.segmentID,
+                    segmentID: entry.segment.segmentID,
                     fontSize: draftSize,
                     width: contentWidth,
-                    maximumLines: draftLineLimit
+                    maximumLines: lineLimit
                 ))
-                var draftTopCursor = draftTop
                 Self.position(
                     draftGroup,
                     top: &draftTopCursor,
@@ -839,6 +846,35 @@ struct SubtitleLayout: Equatable, Sendable {
             ))
         }
         return group
+    }
+
+    private static func selectVisibleDrafts(
+        _ drafts: [(segment: SubtitleLayoutInput.Segment, text: String)],
+        capacity: Int
+    ) -> [(segment: SubtitleLayoutInput.Segment, text: String)] {
+        guard capacity > 0, !drafts.isEmpty else { return [] }
+        guard drafts.count > capacity else { return drafts }
+        if capacity == 1 { return [drafts[0]] }
+
+        var indices: [Int] = [0, drafts.count - 1]
+        var cursor = drafts.count - 2
+        while indices.count < capacity, cursor > 0 {
+            indices.append(cursor)
+            cursor -= 1
+        }
+        return indices.sorted().map { drafts[$0] }
+    }
+
+    private static func draftLineLimits(count: Int, availableLines: Int) -> [Int] {
+        guard count > 0, availableLines >= count else { return [] }
+        var limits = [Int](repeating: 1, count: count)
+        var remaining = availableLines - count
+        for index in stride(from: count - 1, through: 0, by: -1) where remaining > 0 {
+            let additional = min(remaining, 2)
+            limits[index] += additional
+            remaining -= additional
+        }
+        return limits
     }
 
     private static func historyGroup(

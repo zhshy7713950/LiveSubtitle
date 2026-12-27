@@ -380,3 +380,63 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
 - 已把修复包覆盖安装到真机，但尚未在真实 Chrome 语音下人工确认所有长句都完整显示；需要用户复测。
 - 本轮只修复长句在 Captions 与翻译输入上限之间的丢失，不改变 AI 请求预算、翻译超时或 Presentation 动画节奏。
 - G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证。
+
+---
+
+# TASK-11 待确认队列与粗粒度长句保留交接
+
+- 基线 commit：`36670cf`。
+- 任务分支 / commit：`codex/pip-focus-ab`；本轮修改随本分支后续提交。
+- 前置报告：本文件上方“TASK-11 长句确认丢失修复交接”；G0 仍未完成。
+- 状态：待审查；已覆盖安装并启动到已连接 iPhone，真实长句语音场景待用户确认。
+
+## 改动
+
+- 用户继续反馈：前一段已在待确认区域展示，说到后一段时前段没有确认就消失，长句尤其明显。定位到两处独立原因，并一并修复。
+- `LiveSubtitle/Presentation/SubtitleLayout.swift`：下方待确认区原先只取最新一个 `draft`，新草稿出现时旧草稿立即被布局排除；若旧段译文仍在等待，或旧段在新焦点之前，就会从画面消失。现在按源时间保留所有可显示的待确认段，不再因新草稿到来而排除旧段；旧待确认段即使位于新焦点之前，也继续留在下方待确认区，直到译文到达或确认。
+- 待确认区按可用行数分配：每个选中段至少保留一行，剩余行优先给最新草稿；空间不足时同时保留最旧和最新待确认段，最旧段不会因新草稿到来被直接顶掉。焦点位置、字号和固定槽位不变，历史段数为待确认段让位。
+- `LiveSubtitle/Captions/CaptionSegmenter.swift`：补充 final 延续、utterance 切换、空 final、粗粒度 spans 和长 final 尾段的保留路径。final 从已展示 provisional 之后开始时，先确认旧 provisional 再处理新内容；utterance 切换时先确认旧 utterance 的 closed provisional 和 active；空 final 复用原 segmentID 确认已有 provisional。
+- 非 final 长文本遇到粗粒度 spans、无法安全建立字符／音频检查点时，不再清空状态并发送 discontinuity，而是保留整段可修订 provisional；final 到来后再拆分。final 拆分优先使用安全 span 边界；没有安全边界时按字符上限拆分，并在已知音频区间内确定性地插值出单调、不重叠的子区间，保证文本不丢失、排序不反转。
+- final 拆分尽量复用已有 provisional 的 segmentID；接近 120 字上限的尾段不再强拆成极小残片（例如 250 字拆为 `[80, 80, 90]`），仍不超过 `sourceCharacterLimit = 120`。final 处理期间即使 normalizer 请求 discontinuity，也先输出已计算的 final 块，不再把整段 final 丢弃。
+- `LiveSubtitleTests/Presentation/SubtitleLayoutTests.swift`：新增多个待确认草稿同时可见、旧待确认段不因新草稿或新焦点消失、确认后原位移入焦点且不重复的回归；同步调整“迟到旧确认”动画断言，验证旧待确认段从下方移动进历史而非凭空淡入。
+- `LiveSubtitleTests/Captions/CaptionSegmenterTests.swift`：新增 final 延续确认旧预览、粗 span 复用 provisional 边界、final 延续确认 closed provisional、空 final 确认、utterance 切换确认、安全 span 边界拆分、粗粒度长 final 无丢失拆分，以及 `CaptionSegmenter → CaptionStore` 的粗粒度长句全链路回归；Captions 主机检查由 32 项增至 41 项。
+- 本轮因用户直接报告 Captions 丢句，继续跨任务修改 `LiveSubtitle/Captions/` 与 `LiveSubtitleTests/Captions/`；未修改公共 Contracts、Translation、Session、App 装配、Config 或 Xcode 工程。
+
+## 类型与装配
+
+- 无公共类型、协议、initializer 或 App 装配变化。
+- Presentation 仍只消费既有 `SubtitleSnapshot`；Captions 仍消费既有 `SpeechEvent` 并输出既有 `SegmentEvent`。
+- 粗粒度时间戳回退只在 SDK 没有可靠字符／音频边界时用于 final 拆分，生成的子区间限定在原事件已知音频范围内；不会写入磁盘、日志或上传。
+
+## 流、上限与取消
+
+- 仍使用既有有界事件通道、最近十段存储和 source character 上限；没有新增异步流、网络或持久化。
+- 待确认区显示数量仍受布局可用高度和既有十段保留上限约束；旧段被选中时至少保留一行，长文本可在待确认区截断，但不会因新草稿出现而被静默移除。
+- final 拆块、discontinuity、reset、generation 失效和旧会话回调继续走既有清理路径；正文不落盘、不写日志。
+
+## 验证
+
+| 命令或设备步骤 | 环境 / 用例数 | 结果 | 未通过原因 |
+| --- | --- | --- | --- |
+| 修改前 `TASK06_HOST_CHECK` | 新增粗粒度长 final 用例 | 先失败，复现整段 final 被丢弃 | 保留 RED 证据 |
+| 修改前 `TASK11_HOST_CHECK` | 新增多个待确认段用例 | 先失败，复现前段草稿消失 | 保留 RED 证据 |
+| `TASK06_HOST_CHECK` | Swift 6 严格并发、warnings-as-errors；41 项 | 全部通过 | 不执行 iOS SDK／设备行为 |
+| `TASK11_HOST_CHECK` | Swift 6 严格并发、warnings-as-errors；Presentation 全套 | 全部通过 | 不执行真实 AVKit／设备行为 |
+| 同一 host checks，`-sanitize=address` / `-sanitize=thread` | TASK-06 41 项 / TASK-11 全套 | 均通过 | 不包含真实媒体对象 |
+| `./scripts/test.sh '<simulator-UDID>' -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-` | iOS 27.3 模拟器 / iPhone 17；31 suites / 277 tests | 277 项全部通过 | 模拟器行为证据，不代替真机语音链路 |
+| `./scripts/verify.sh` | 文档、plist、工程、device-debug、device-release、simulator-tests | 退出码 0，全部通过 | 构建证据，不代替行为测试或 G0 |
+| 自动开发签名真机 Debug 构建 | 已连接 iPhone 17 Pro | 构建成功 | 构建与签名证据 |
+| `xcrun devicectl device install app` / `process launch` | 同一已连接设备；本轮构建包 | 覆盖安装并启动成功 | 仅安装启动证据，不是 G0 或真实长句验收 |
+
+## 契约请求
+
+- 无公共 Contracts 变化。
+- 请集成人同步正式方案 §9.2：同一 utterance 的 final 延续、utterance 切换、空 final 和粗粒度时间戳都必须先保留已展示 provisional，再拆分或确认，不得静默 remove；粗粒度 final 可在已知音频区间内按字符比例生成单调子区间作为兜底。
+- 请集成人同步正式方案 §12.1：下方待确认区可同时显示多个未确认段，按源时间排序；新草稿不得顶掉旧待确认段，空间不足时优先保留最旧和最新段，焦点槽位保持不动。
+
+## 未验证与已知问题
+
+- 已覆盖安装并启动到真机，但真实 Chrome 语音下的长句、连续多段和粗粒度时间戳场景仍需用户复测；本轮不能写成 G0 或真机语音链路通过。
+- 粗粒度时间戳 fallback 生成的是基于原事件区间的近似子区间，只用于分段顺序和显示；没有伪造新的识别内容，也不替代真实 SDK 时序证据。
+- 待确认区高度有限；极多待确认段无法全部同时显示时，布局优先保留最旧和最新段，中间段仍可能在视觉上暂不可见，但其字幕数据未被删除，确认后会按源顺序进入焦点／历史。
+- G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证。

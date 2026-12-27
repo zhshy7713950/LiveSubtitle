@@ -589,6 +589,136 @@ private func checkLongDraftUsesDraftAreaWithoutOverlappingStatus() throws {
     )
 }
 
+private func checkPendingDraftsRemainVisibleUntilConfirmed() throws {
+    let size = CGSize(width: 320, height: 180)
+    let identity = task11Identity()
+    let focusID = UUID()
+    let firstPendingID = UUID()
+    let secondPendingID = UUID()
+    let focus = task11PresentationSegment(
+        id: focusID,
+        source: "Current focus.",
+        translation: "当前焦点译文",
+        stability: .final,
+        start: 0
+    )
+    let firstPending = task11PresentationSegment(
+        id: firstPendingID,
+        source: "First pending part.",
+        translation: "第一段待确认",
+        stability: .provisional,
+        isFinal: true,
+        start: 1_000
+    )
+    let secondPending = task11PresentationSegment(
+        id: secondPendingID,
+        source: "Second pending part.",
+        translation: "第二段待确认",
+        stability: .provisional,
+        isFinal: true,
+        start: 2_000
+    )
+    let layout = SubtitleLayout(
+        snapshot: SubtitleSnapshot(
+            identity: identity,
+            segments: [focus, firstPending, secondPending],
+            displayCount: 3,
+            displayStyle: .translationOnly,
+            effectiveMode: .ai,
+            status: .listening
+        ),
+        size: size
+    )
+    let focusLines = layout.lines.filter { $0.role == .translation && $0.segmentID == focusID }
+    let firstLines = layout.lines.filter { $0.role == .draft && $0.segmentID == firstPendingID }
+    let secondLines = layout.lines.filter { $0.role == .draft && $0.segmentID == secondPendingID }
+    try task11Require(!firstLines.isEmpty, "the earlier pending draft disappeared when a later draft arrived")
+    try task11Require(!secondLines.isEmpty, "the later pending draft was not shown")
+    try task11Require(
+        (focusLines.last?.baseline.y ?? .infinity) > (firstLines.first?.baseline.y ?? -.infinity),
+        "the first pending draft was not placed below the focused translation"
+    )
+    try task11Require(
+        (firstLines.last?.baseline.y ?? .infinity) > (secondLines.first?.baseline.y ?? -.infinity),
+        "pending drafts did not retain source-time order"
+    )
+    try task11Require(
+        firstLines.allSatisfy { line in focusLines.allSatisfy { line.fontSize < $0.fontSize } },
+        "pending drafts were not smaller than the focused translation"
+    )
+
+    let firstConfirmed = task11PresentationSegment(
+        id: firstPendingID,
+        source: "First pending part.",
+        translation: "第一段已确认",
+        stability: .final,
+        start: 1_000
+    )
+    let afterFirstConfirmation = SubtitleLayout(
+        snapshot: SubtitleSnapshot(
+            identity: identity,
+            segments: [focus, firstConfirmed, secondPending],
+            displayCount: 3,
+            displayStyle: .translationOnly,
+            effectiveMode: .ai,
+            status: .listening
+        ),
+        size: size
+    )
+    try task11Require(
+        afterFirstConfirmation.lines.contains {
+            $0.segmentID == firstPendingID && $0.role == .translation
+        },
+        "the confirmed pending draft did not move into the focused translation"
+    )
+    try task11Require(
+        !afterFirstConfirmation.lines.contains {
+            $0.segmentID == firstPendingID && $0.role == .draft
+        },
+        "the confirmed draft remained duplicated in the pending area"
+    )
+    try task11Require(
+        afterFirstConfirmation.lines.contains {
+            $0.segmentID == secondPendingID && $0.role == .draft
+        },
+        "the later pending draft disappeared after the earlier draft was confirmed"
+    )
+
+    let olderPendingID = UUID()
+    let newerFocusID = UUID()
+    let olderPending = task11PresentationSegment(
+        id: olderPendingID,
+        source: "Older pending sentence.",
+        translation: nil,
+        stability: .final,
+        start: 0
+    )
+    let newerFocus = task11PresentationSegment(
+        id: newerFocusID,
+        source: "Newer settled sentence.",
+        translation: "新句已经确认",
+        stability: .final,
+        start: 1_000
+    )
+    let olderPendingLayout = SubtitleLayout(
+        snapshot: SubtitleSnapshot(
+            identity: identity,
+            segments: [olderPending, newerFocus],
+            displayCount: 3,
+            displayStyle: .bilingual,
+            effectiveMode: .ai,
+            status: .listening
+        ),
+        size: size
+    )
+    try task11Require(
+        olderPendingLayout.lines.contains {
+            $0.segmentID == olderPendingID && $0.role == .draft
+        },
+        "an older pending translation disappeared after a newer sentence entered focus"
+    )
+}
+
 private func checkSmallFocusWrapsWithoutEllipsis() throws {
     let size = CGSize(width: 320, height: 180)
     let identity = task11Identity()
@@ -897,11 +1027,16 @@ private func checkLateHistoryConfirmationOnlyAnimatesHistory() throws {
     let targetHistory = try task11Value(
         to.lines.first { $0.segmentID == oldID && $0.role == .historyTranslation }
     )
+    let fromPending = try task11Value(
+        from.lines.first { $0.segmentID == oldID && $0.role == .draft }
+    )
     try task11Require(movingFocus.baseline == fromFocus.baseline &&
                         movingFocus.baseline == targetFocus.baseline,
                       "a late old confirmation moved the current focus")
-    try task11Require(historyLine.opacity > 0 && historyLine.opacity < 1,
-                      "the late history confirmation did not fade in")
+    try task11Require(historyLine.opacity > 0,
+                      "the late history confirmation disappeared during its move")
+    try task11Require(historyLine.baseline.y > fromPending.baseline.y,
+                      "the pending history confirmation did not move upward from the pending area")
     try task11Require(historyLine.baseline.y < targetHistory.baseline.y,
                       "the late history confirmation did not rise into its history slot")
 }
@@ -945,6 +1080,7 @@ func runSubtitleLayoutChecks() throws {
     try checkBilingualSourceStaysAbovePrimaryAndTranslationOnlyOmitsIt()
     try checkDisplayCountPreservesPrimaryAndDraftWithoutScrolling()
     try checkLongDraftUsesDraftAreaWithoutOverlappingStatus()
+    try checkPendingDraftsRemainVisibleUntilConfirmed()
     try checkSmallFocusWrapsWithoutEllipsis()
     try checkConfirmationMotionScrollsAllThreeStagesContinuously()
     try checkRevisionMotionFadesUpWithoutDuplicatingHistory()
@@ -2029,6 +2165,9 @@ struct SubtitleLayoutTests {
     }
     @Test func testLongDraftUsesDraftAreaWithoutOverlappingStatus() throws {
         try checkLongDraftUsesDraftAreaWithoutOverlappingStatus()
+    }
+    @Test func testPendingDraftsRemainVisibleUntilConfirmed() throws {
+        try checkPendingDraftsRemainVisibleUntilConfirmed()
     }
     @Test func testSmallFocusWrapsWithoutEllipsis() throws {
         try checkSmallFocusWrapsWithoutEllipsis()
