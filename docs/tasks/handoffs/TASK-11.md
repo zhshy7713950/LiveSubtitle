@@ -77,3 +77,55 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
 - 默认并行的全量真机运行中，既有 Cloud `testProvisionalThrottle` 出现两次 `throttling dropped final completion`，单独复跑及 Cloud 主机测试通过；使用 `-parallel-testing-enabled NO` 后全量 161 项通过。该跨 suite 并行波动未在本任务修改，集成人后续应核查测试隔离。
 - TASK-13 需在 start 抛出或收到 failed／closed／replaced 时沿用 Session 停止协议；恢复界面后再次离开 App 时，可对同一 sessionID 调用 start，保留当前字幕并更换旧 PiP adapter。
 - 不把本任务的固定输入、编译和 sanitizer 结果写成 Chrome、双 PiP 或十五分钟后台能力通过。
+
+---
+
+# TASK-11 A+B 固定主译文与灰色草稿修订交接
+
+- 基线 commit：`4293ea5`（`main`）。
+- 任务分支 / commit：`codex/pip-focus-ab`；实现提交 `8054de0`，本交接随该分支后续交接提交。
+- 前置报告：本文件上方原 TASK-11 交接；G0 仍未完成，本轮不以安装、启动或模拟器结果替代真机 PiP 验收。
+- 状态：待审查；真机 A+B 视觉验收待用户完成。
+
+## 改动
+
+- `LiveSubtitle/Presentation/SubtitleLayout.swift`：改为固定分区布局。中部白色主译文槽的起始位置、字号、行高和最大行数只由尺寸与字体度量决定；主译文只取源时间顺序中最新且 `stability == .final`、翻译 `isFinal == true` 的段。草稿、状态、历史段和长文本变化不移动或清空已定稿主译文。
+- provisional 段、AI 流式未定稿译文、pending/failed 段只进入主译文下方的灰色小字区；不显示“更新中”，不显示“本地”。AI 定稿后原位替换主译文，且不会重复留在草稿区；本地最终译文仍保留“本地 · ”标记。
+- final 段修订时保留上一份已定稿译文作为主译文，新版本在灰色草稿区显示，待新版本 final 后原位替换。旧句迟到 final 不会抢回最新主译文。
+- 双语原文固定在主译文上方；仅译文模式不显示原文。历史段按源时间顺序放在上方，`displayCount` 优先保留主译文与草稿，剩余名额才给历史段；空间不足时历史区优先保留译文并省略次要原文，避免挤动固定主译文。
+- `LiveSubtitleTests/Presentation/SubtitleLayoutTests.swift`：新增固定主译文、首句草稿、迟到旧 final、AI 流式草稿、final 修订与本地标记、双语原文位置、`displayCount`、长草稿与状态区不重叠等回归；同步更新旧“更新中”断言。
+- 未修改 renderer、PiP、Session、Scheduling、Contracts、Config、AI 请求或超时逻辑。
+
+## 类型与装配
+
+- `SubtitleLayoutInput`、`SubtitleLayout` 保持 Presentation 内部类型；无公共 Contracts 类型、initializer 或协议遵守变化。
+- `SubtitleLayoutInput` 仅增加内部 segment kind 与灰色草稿角色；不要求 TASK-13 或 App 装配修改。
+
+## 流、上限与取消
+
+- 本轮没有新增异步流、网络调用或持久化。布局只处理既有 `SubtitleSnapshot` 的 Sendable 自有值；字幕文本不落盘、不上传、不写日志。
+- 主译文、草稿、历史区和状态区均有固定高度或行数上限；历史段数量仍受 `displayCount` 与 `RuntimePolicy.retainedSegmentLimit` 约束。
+
+## 验证
+
+| 命令或设备步骤 | 环境 / 用例数 | 结果 | 未通过原因 |
+| --- | --- | --- | --- |
+| `./scripts/verify.sh` | 最新实现提交；文档、plist、工程、device-debug、device-release、simulator-tests 构建 | 全部通过；`Framework validation complete; behavioral tests and G0 were not run.` | 构建证据，不代替行为测试或 G0 |
+| 同源 host checks（`TASK11_HOST_CHECK`） | Swift 6 严格并发、warnings-as-errors | 通过；`TASK-11 host checks passed; no SDK/device behavior tested.` | 不执行真实 AVKit／设备行为 |
+| `./scripts/test.sh '<simulator-UDID>' -only-testing:LiveSubtitleTests/SubtitleLayoutTests` | iOS 27.3 模拟器 / iPhone 17；22 项 | 22 项通过 | 模拟器布局证据，不证明真机 PiP |
+| `./scripts/test.sh '<simulator-UDID>' -only-testing:LiveSubtitleTests` | iOS 27.3 模拟器 / iPhone 17；31 suites / 255 tests | 255 项通过 | 模拟器行为证据，不代替真机链路 |
+| 自动开发签名真机 Debug 构建 | 已连接 iPhone 17 Pro；当前工作树 | 构建成功；签名校验通过 | 构建与签名证据 |
+| `xcrun devicectl device install app` / `process launch` | 同一已连接设备；本轮构建包 | 安装成功并启动成功 | 仅安装启动证据，不是 G0 或 A+B 真机视觉验收 |
+| 任务卡逐项验收 | 固定 snapshot、主机与模拟器布局测试 | 固定主译文、灰色草稿、迟到旧 final、AI 流式、修订、双语原文、显示段数与长草稿回归均有通过证据 | 真实 iPhone PiP 界面与 Chrome 链路未验证 |
+
+## 契约请求
+
+- 无公共 Contracts 变化。
+- 请集成人在合并时同步正式设计文档：`docs/development-spec.md` §4.3 的 `displayCount` 优先级、§9.3 的 final 修订保留旧主译文与“不显示更新中”、§9.3.2 的 provisional／AI 流式草稿规则、§12.1 的固定主译文／下方草稿／上方原文布局，以及 `TASK-17` 中旧的“更新中”措辞。主工作区已有未提交文档修改，本分支未覆盖或提交这些文件。
+
+## 未验证与已知问题
+
+- 真实 iPhone PiP 上的 A+B 视觉验收（固定焦点、灰色草稿、长句、缩放、恢复、拖动）待用户验证。
+- G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证；本轮未请求真实服务。
+- 模拟器测试不能证明真机 PiP 的系统行为；安装和启动成功也不能写成 G0 通过。
+- 本分支的正式文档仍是基线版本，旧的“更新中”设计措辞需由集成人按上面的文档请求同步。
