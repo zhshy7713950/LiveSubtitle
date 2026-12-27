@@ -103,21 +103,15 @@ struct SubtitleLayoutInput: Equatable, Sendable {
         segments = snapshot.segments.map { segment in
             let presentation: (text: String?, kind: SegmentKind)
             switch segment.translationState {
-            case .translated(let text, let isFinal, let provider):
+            case .translated(let text, let isFinal, _):
                 if segment.stability == .final, isFinal {
-                    presentation = (
-                        Self.marked(text, provider: provider, effectiveMode: snapshot.effectiveMode),
-                        .committed
-                    )
+                    presentation = (text, .committed)
                 } else {
                     presentation = (text, .draft)
                 }
-            case .updating(let previousText, let previousProvider):
+            case .updating(let previousText, _):
                 if segment.stability == .final, let previousText {
-                    presentation = (
-                        Self.marked(previousText, provider: previousProvider, effectiveMode: snapshot.effectiveMode),
-                        .committed
-                    )
+                    presentation = (previousText, .committed)
                 } else {
                     presentation = (previousText, .draft)
                 }
@@ -161,14 +155,6 @@ struct SubtitleLayoutInput: Equatable, Sendable {
         )
     }
 
-    private static func marked(
-        _ text: String,
-        provider: TranslationProvider?,
-        effectiveMode: EffectiveMode
-    ) -> String {
-        guard effectiveMode == .ai, provider == .local else { return text }
-        return "本地 · " + text
-    }
 }
 
 enum SubtitleMotionKind: Equatable, Sendable {

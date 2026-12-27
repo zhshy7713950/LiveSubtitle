@@ -231,3 +231,50 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
 - 真实 iPhone PiP 上新的滚动观感、单帧步进是否仍显卡顿、突发多段 final 是否逐段经过焦点，待用户真机确认。
 - 当前仍受 `RuntimePolicy.maximumRenderFPS = 10` 限制；本轮改善的是每帧位移分布、帧间隔稳定性和布局缓存，不把帧率提高写成已实现。
 - 真实 AI 服务下的“本地 ·”出现场景、全局回退原因、G0、Chrome 播放器冲突和后台持续显示仍未验证。
+
+---
+
+# TASK-11 去除字幕“本地 ·”来源前缀交接
+
+- 基线 commit：`3023420`。
+- 任务分支 / commit：`codex/pip-focus-ab`；本轮修改随本分支后续提交。
+- 前置报告：本文件上方“TASK-11 真机卡顿与确认队列修复交接”。
+- 状态：待审查；已覆盖安装并启动到已连接 iPhone。
+
+## 改动
+
+- 用户明确决定：字幕正文不再显示翻译来源前缀，即使 AI 全局模式下某一段实际由本地翻译或本地修订，也不展示“本地 ·”。
+- `LiveSubtitle/Presentation/SubtitleLayout.swift`：删除 `SubtitleLayoutInput.marked`；`.translated` 与 `.updating` 直接展示译文，不再读取 `effectiveMode` 或 `provider` 拼接可见前缀。内部 `CaptionSegment` 仍保留实际 provider，翻译调度和全局故障回退语义不变。
+- AI 全局故障时的状态行“AI 不可用，已切换本地”仍保留；本轮只移除字幕正文里的“本地 ·”来源标记。
+- `LiveSubtitleTests/Presentation/SubtitleLayoutTests.swift`：将本地标记测试改为验证 `.local` 与 `.ai` 都不添加可见前缀；最终修订测试验证仍保留上一份主译文且正文为“修订译文”。
+- 未修改 Session、Scheduling、AI、公共 Contracts、Config、Xcode 工程或 App 装配。
+
+## 卡顿判断
+
+- 代码路径中的确定性上限是 `RuntimePolicy.maximumRenderFPS = 10`，即目标帧间隔 100 ms；1500 ms 确认滚动最多约 15 帧，单凭该上限就无法达到 30/60 fps 的连续观感。
+- 当前每帧仍需创建并锁定 `CVPixelBuffer`、创建 `CGContext`、逐行重建 `CTLine` 并绘制、创建 `CMSampleBuffer`，最后交给 `AVSampleBufferDisplayLayer`；目标布局换行已缓存，但像素栅格化与 CoreText 行对象没有缓存。
+- 连续 final 按源顺序逐段等待 1500 ms 动画完成，突发多段确认会形成顺序队列；该策略避免跳过中间焦点，但会放大滞后和“卡住”的体感。
+- 尚未采集真机上的单帧构建耗时、实际入队间隔、显示层丢帧或背压，因此不能把上述代码成本写成已实测的精确占比。
+
+## 验证
+
+| 命令或设备步骤 | 环境 / 用例数 | 结果 | 未通过原因 |
+| --- | --- | --- | --- |
+| `TASK11_HOST_CHECK` 同源行为检查 | Swift 6 严格并发、warnings-as-errors | 通过 | 不执行真实 AVKit／设备行为 |
+| `./scripts/test.sh '<simulator-UDID>' -parallel-testing-enabled NO -only-testing:LiveSubtitleTests CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-` | iOS 27.3 模拟器 / iPhone 17；31 suites / 264 tests | 264 项全部通过 | 模拟器行为证据，不代替真机观感 |
+| `./scripts/verify.sh` | 文档、plist、工程、device-debug、device-release、simulator-tests | 退出码 0，全部通过 | 构建证据，不代替行为测试或 G0 |
+| 自动开发签名真机 Debug 构建 | 已连接 iPhone 17 Pro | 构建成功；`codesign --verify --deep --strict` 通过 | 构建与签名证据 |
+| `xcrun devicectl device install app` | 同一已连接设备；本轮构建包 | 覆盖安装成功 | 安装证据 |
+| `xcrun devicectl device process launch` | 同一设备；本轮构建包 | 启动成功 | 仅安装启动证据，不是 G0 或真实 PiP 视觉验收 |
+
+## 契约请求
+
+- 无公共 Contracts 变化，无需集成人修改 App 装配。
+- 请集成人同步正式方案 §10.1，删除“单段本地更新使用轻量本地标记”的展示要求；本文件上方关于保留“本地 ·”的旧交接说明由本次用户决定覆盖。
+- 若后续按性能建议提高动画帧率，`RuntimePolicy.maximumRenderFPS` 属公共 Contracts，需集成人先修改参数与正式方案；本分支未越权修改。
+
+## 未验证与已知问题
+
+- 字幕“本地 ·”去除后的真机视觉结果待用户确认。
+- 真实 iPhone PiP 的滚动卡顿、单帧构建耗时、实际显示帧率和连续确认积压仍未通过真机指标验证。
+- G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证。

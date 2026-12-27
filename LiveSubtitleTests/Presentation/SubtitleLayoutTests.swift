@@ -408,7 +408,7 @@ private func checkAIStreamingDraftNeverReplacesSettledPrimary() throws {
     )
 }
 
-private func checkFinalRevisionKeepsPreviousPrimaryAndLocalBadge() throws {
+private func checkFinalRevisionKeepsPreviousPrimaryWithoutProviderPrefix() throws {
     let size = CGSize(width: 400, height: 240)
     let identity = task11Identity()
     let segmentID = UUID()
@@ -452,8 +452,8 @@ private func checkFinalRevisionKeepsPreviousPrimaryAndLocalBadge() throws {
         "updating a final sentence replaced the old primary too early"
     )
     try task11Require(
-        revised.lines.filter { $0.role == .translation }.map(\.text).joined() == "本地 · 修订译文",
-        "a final local revision lost its local source marker"
+        revised.lines.filter { $0.role == .translation }.map(\.text).joined() == "修订译文",
+        "a final revision kept a local provider prefix"
     )
 }
 
@@ -874,7 +874,7 @@ func runSubtitleLayoutChecks() throws {
     try checkUnsettledFirstSentenceNeverOccupiesTheWhiteSlot()
     try checkNewFinalReplacesPrimaryInPlaceAndLateOldFinalCannotStealIt()
     try checkAIStreamingDraftNeverReplacesSettledPrimary()
-    try checkFinalRevisionKeepsPreviousPrimaryAndLocalBadge()
+    try checkFinalRevisionKeepsPreviousPrimaryWithoutProviderPrefix()
     try checkBilingualSourceStaysAbovePrimaryAndTranslationOnlyOmitsIt()
     try checkDisplayCountPreservesPrimaryAndDraftWithoutScrolling()
     try checkLongDraftUsesDraftAreaWithoutOverlappingStatus()
@@ -1759,7 +1759,7 @@ private struct Task11HostChecks {
 }
 #else
 struct SubtitleLayoutTests {
-    @Test func testLocalBadgeOnlyWhenFinalTextIsLocal() {
+    @Test func testProviderDoesNotAddVisiblePrefix() {
         let base = task11Segment(source: "A", translation: nil)
         func label(_ stability: CaptionStability, _ provider: TranslationProvider) -> String? {
             let segment = CaptionSegment(segmentID: base.segmentID, utteranceID: base.utteranceID,
@@ -1770,7 +1770,7 @@ struct SubtitleLayoutTests {
             return SubtitleLayoutInput(snapshot: snapshot).segments.first?.translationText
         }
         #expect(label(.provisional, .local) == "甲")
-        #expect(label(.final, .local) == "本地 · 甲")
+        #expect(label(.final, .local) == "甲")
         #expect(label(.final, .ai) == "甲")
     }
 
@@ -1789,8 +1789,8 @@ struct SubtitleLayoutTests {
     @Test func testAIStreamingDraftNeverReplacesSettledPrimary() throws {
         try checkAIStreamingDraftNeverReplacesSettledPrimary()
     }
-    @Test func testFinalRevisionKeepsPreviousPrimaryAndLocalBadge() throws {
-        try checkFinalRevisionKeepsPreviousPrimaryAndLocalBadge()
+    @Test func testFinalRevisionKeepsPreviousPrimaryWithoutProviderPrefix() throws {
+        try checkFinalRevisionKeepsPreviousPrimaryWithoutProviderPrefix()
     }
     @Test func testBilingualSourceStaysAbovePrimaryAndTranslationOnlyOmitsIt() throws {
         try checkBilingualSourceStaysAbovePrimaryAndTranslationOnlyOmitsIt()
