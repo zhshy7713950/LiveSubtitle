@@ -286,7 +286,7 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
 - 基线 commit：`a41c3aa`。
 - 任务分支 / commit：`codex/pip-focus-ab`；本轮修改随本分支后续提交。
 - 前置报告：本文件上方“TASK-11 去除字幕‘本地 ·’来源前缀交接”。
-- 状态：待审查；已覆盖安装并启动到已连接 iPhone，帧耗时控制台采集等待用户复现。
+- 状态：待审查；已覆盖安装并启动到已连接 iPhone，已采集到用户复现的 confirmation 动画帧耗时样本。
 
 ## 改动
 
@@ -309,7 +309,8 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
 | `./scripts/verify.sh` | 文档、plist、工程、device-debug、device-release、simulator-tests | 退出码 0，全部通过 | 构建证据，不代替行为测试或 G0 |
 | 自动开发签名真机 Debug 构建 | 已连接 iPhone 17 Pro；`DEVELOPMENT_TEAM` 使用现有本地配置 | 构建成功；`codesign --verify --deep --strict` 通过 | 构建与签名证据 |
 | `xcrun devicectl device install app` | 同一已连接设备；本轮构建包 | 覆盖安装成功 | 安装证据 |
-| `xcrun devicectl device process launch --console ... -- --frame-metrics` | 同一设备；帧耗时控制台采集 | 启动成功，等待应用终止以汇总指标 | 尚未取得用户复现后的帧耗时数据 |
+| `xcrun devicectl device process launch --console ... -- --frame-metrics` | 同一设备；帧耗时控制台采集 | 启动成功 | 仅安装启动证据 |
+| 真机 `--frame-metrics` 控制台抽样 | iPhone 17 Pro；用户复现的 confirmation 动画 | 构建约 0.4–8.3 ms（多数 4–7 ms），入队约 0.1–2.2 ms；后续入队间隔多数 31–36 ms、少量 26–45 ms；调度滞后多数 0.2–2.3 ms、偶发约 7.1 ms；静态切动画的首帧间隔约 58–65 ms | 仅应用侧指标，不包含 AVKit 真正显示、GPU 合成或系统丢帧 |
 
 ## 契约请求
 
@@ -319,7 +320,7 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
 
 ## 未验证与已知问题
 
-- 真实 iPhone PiP 上 30 fps 动画的实际观感、帧耗时分布、调度滞后、连续确认是否仍积压，待用户复现后读取控制台／Instruments 数据。
+- 真机 confirmation 动画的应用侧构建与入队抽样已确认远低于 33 ms 帧预算；实际观感、修订／迟到历史动画和连续确认是否仍积压待用户确认。
 - 尚未记录 AVKit 实际显示帧率、屏幕呈现延迟和系统丢帧；`--frame-metrics` 只提供应用侧构建、入队和入队间隔。
 - 极端超长焦点在最小字号下仍超过物理可用高度时没有分页或滚动兜底；当前不截断为省略号，该边界不在本轮小屏回归范围内。
 - G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证。
