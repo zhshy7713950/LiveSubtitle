@@ -44,14 +44,20 @@ struct SubtitleFrame: Sendable {
     let layout: SubtitleLayout
     let pixelSize: CGSize
     let presentationTimeStamp: CMTime
+    let frameRate: Int
     #if !TASK11_HOST_CHECK
     let sample: CMReadySampleBuffer<CMSampleBuffer.DynamicContent>
     #endif
 
-    init(layout: SubtitleLayout, presentationTimeStamp: CMTime) throws {
+    init(
+        layout: SubtitleLayout,
+        presentationTimeStamp: CMTime,
+        frameRate: Int = RuntimePolicy.maximumRenderFPS
+    ) throws {
         guard layout.size.width.isFinite, layout.size.height.isFinite,
               layout.size.width > 0, layout.size.height > 0 else { throw FailureCode.pipFailed }
         self.layout = layout
+        self.frameRate = max(frameRate, 1)
         let longSide = max(layout.size.width, layout.size.height)
         // AVKit can report a small window while animating or resizing it. Preserve the
         // layout aspect ratio and draw fresh glyphs into a bounded, higher-density frame.
@@ -62,7 +68,12 @@ struct SubtitleFrame: Sendable {
         )
         self.presentationTimeStamp = presentationTimeStamp
         #if !TASK11_HOST_CHECK
-        sample = try Self.makeSample(layout: layout, pixelSize: pixelSize, presentationTimeStamp: presentationTimeStamp)
+        sample = try Self.makeSample(
+            layout: layout,
+            pixelSize: pixelSize,
+            presentationTimeStamp: presentationTimeStamp,
+            frameRate: self.frameRate
+        )
         #endif
     }
 
@@ -70,7 +81,8 @@ struct SubtitleFrame: Sendable {
     private nonisolated static func makeSample(
         layout: SubtitleLayout,
         pixelSize: CGSize,
-        presentationTimeStamp: CMTime
+        presentationTimeStamp: CMTime,
+        frameRate: Int
     ) throws -> CMReadySampleBuffer<CMSampleBuffer.DynamicContent> {
         let width = Int(pixelSize.width)
         let height = Int(pixelSize.height)
@@ -116,7 +128,7 @@ struct SubtitleFrame: Sendable {
             throw FailureCode.pipFailed
         }
         var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: CMTimeScale(RuntimePolicy.maximumRenderFPS)),
+            duration: CMTime(value: 1, timescale: CMTimeScale(frameRate)),
             presentationTimeStamp: presentationTimeStamp,
             decodeTimeStamp: .invalid
         )
@@ -181,7 +193,10 @@ actor SubtitleFrameBuilder: SubtitleFrameBuilding {
         let target = targetLayout(input: input, size: size)
         return try SubtitleFrame(
             layout: motion.map { SubtitleLayout(motion: $0, target: target) } ?? target,
-            presentationTimeStamp: presentationTimeStamp
+            presentationTimeStamp: presentationTimeStamp,
+            frameRate: motion == nil
+                ? RuntimePolicy.maximumRenderFPS
+                : RuntimePolicy.maximumAnimationRenderFPS
         )
     }
 
@@ -269,6 +284,7 @@ final class SubtitleRenderer: SubtitleRendering {
     private let output: any SubtitleFrameOutput
     private let clock: any MonotonicClock
     private let builder: any SubtitleFrameBuilding
+    private let timingRecorder: any SubtitleFrameTimingRecording
     private var renderSize: CGSize
     private var activeSessionID: UUID?
     private var latestInput: SubtitleLayoutInput?
@@ -299,12 +315,14 @@ final class SubtitleRenderer: SubtitleRendering {
         output: any SubtitleFrameOutput,
         clock: any MonotonicClock,
         builder: any SubtitleFrameBuilding = SubtitleFrameBuilder(),
+        timingRecorder: any SubtitleFrameTimingRecording = SubtitleFrameTimingSignposter(),
         displayLayer: AVSampleBufferDisplayLayer = AVSampleBufferDisplayLayer(),
         renderSize: CGSize = CGSize(width: 960, height: 540)
     ) {
         self.output = output
         self.clock = clock
         self.builder = builder
+        self.timingRecorder = timingRecorder
         self.renderSize = renderSize
         self.displayLayer = displayLayer
     }
@@ -313,11 +331,13 @@ final class SubtitleRenderer: SubtitleRendering {
         output: any SubtitleFrameOutput,
         clock: any MonotonicClock,
         builder: any SubtitleFrameBuilding = SubtitleFrameBuilder(),
+        timingRecorder: any SubtitleFrameTimingRecording = SubtitleFrameTimingSignposter(),
         renderSize: CGSize = CGSize(width: 960, height: 540)
     ) {
         self.output = output
         self.clock = clock
         self.builder = builder
+        self.timingRecorder = timingRecorder
         self.renderSize = renderSize
     }
     #endif
@@ -336,20 +356,35 @@ final class SubtitleRenderer: SubtitleRendering {
         await clearTask?.value
         let input = SubtitleLayoutInput(waitingForAudio: ())
         let scheduledUptime = clock.now().uptimeNanoseconds
+        let buildStart = clock.now().uptimeNanoseconds
         let frame = try await builder.make(
             input: input,
             motion: nil,
             size: renderSize,
             presentationTimeStamp: nextPTS(now: scheduledUptime)
         )
+        let buildEnd = clock.now().uptimeNanoseconds
         try Task.checkCancellation()
         guard activeSessionID == sessionID, workID == token else { throw CancellationError() }
+        let enqueueStart = clock.now().uptimeNanoseconds
         try output.enqueue(frame)
+        let enqueueEnd = clock.now().uptimeNanoseconds
+        timingRecorder.record(SubtitleFrameTiming(
+            kind: nil,
+            buildNanoseconds: buildEnd >= buildStart ? buildEnd - buildStart : 0,
+            enqueueNanoseconds: enqueueEnd >= enqueueStart ? enqueueEnd - enqueueStart : 0,
+            intervalNanoseconds: lastRenderUptime.map {
+                enqueueEnd >= $0 ? enqueueEnd - $0 : 0
+            },
+            scheduledLagNanoseconds: buildStart >= scheduledUptime
+                ? buildStart - scheduledUptime
+                : 0
+        ))
         latestInput = input
         focusedSegmentID = nil
         renderedInput = input
         lastEnqueuedLayout = frame.layout
-        lastRenderUptime = clock.now().uptimeNanoseconds
+        lastRenderUptime = enqueueEnd
         lastFrameScheduledUptime = scheduledUptime
         scheduleNext()
     }
@@ -538,7 +573,11 @@ final class SubtitleRenderer: SubtitleRendering {
     private func scheduleNext() {
         guard !isComputing else { return }
         let now = clock.now().uptimeNanoseconds
-        let interval = UInt64(1_000_000_000 / max(RuntimePolicy.maximumRenderFPS, 1))
+        let framesPerSecond = activeMotion == nil
+            ? RuntimePolicy.maximumRenderFPS
+            : RuntimePolicy.maximumAnimationRenderFPS
+        let normalizedFPS = UInt64(max(framesPerSecond, 1))
+        let interval = (1_000_000_000 + normalizedFPS - 1) / normalizedFPS
         if activeMotion != nil || needsStaticRender {
             let deadline = lastFrameScheduledUptime.map { max(now, $0 &+ interval) } ?? now
             startTask(deadline: deadline)
@@ -566,6 +605,7 @@ final class SubtitleRenderer: SubtitleRendering {
             guard let self, self.workID == expectedWork,
                   let job = self.makeJob(scheduledUptime: deadline) else { return }
             self.isComputing = true
+            let buildStart = self.clock.now().uptimeNanoseconds
             do {
                 let frame = try await self.builder.make(
                     input: job.input,
@@ -573,7 +613,14 @@ final class SubtitleRenderer: SubtitleRendering {
                     size: job.size,
                     presentationTimeStamp: job.presentationTimeStamp
                 )
-                self.finish(frame, job: job, workID: expectedWork)
+                let buildEnd = self.clock.now().uptimeNanoseconds
+                self.finish(
+                    frame,
+                    job: job,
+                    workID: expectedWork,
+                    buildStart: buildStart,
+                    buildEnd: buildEnd
+                )
             } catch {
                 self.finishBuildFailure(error, workID: expectedWork)
             }
@@ -614,16 +661,35 @@ final class SubtitleRenderer: SubtitleRendering {
         )
     }
 
-    private func finish(_ frame: SubtitleFrame, job: RenderJob, workID: UInt64) {
+    private func finish(
+        _ frame: SubtitleFrame,
+        job: RenderJob,
+        workID: UInt64,
+        buildStart: UInt64,
+        buildEnd: UInt64
+    ) {
         isComputing = false
         guard self.workID == workID, activeSessionID == job.sessionID else {
             scheduleNext()
             return
         }
         do {
+            let enqueueStart = clock.now().uptimeNanoseconds
             try output.enqueue(frame)
+            let enqueueEnd = clock.now().uptimeNanoseconds
+            timingRecorder.record(SubtitleFrameTiming(
+                kind: job.motion?.kind,
+                buildNanoseconds: buildEnd >= buildStart ? buildEnd - buildStart : 0,
+                enqueueNanoseconds: enqueueEnd >= enqueueStart ? enqueueEnd - enqueueStart : 0,
+                intervalNanoseconds: lastRenderUptime.map {
+                    enqueueEnd >= $0 ? enqueueEnd - $0 : 0
+                },
+                scheduledLagNanoseconds: buildStart >= job.scheduledUptime
+                    ? buildStart - job.scheduledUptime
+                    : 0
+            ))
             lastEnqueuedLayout = frame.layout
-            lastRenderUptime = clock.now().uptimeNanoseconds
+            lastRenderUptime = enqueueEnd
             lastFrameScheduledUptime = job.scheduledUptime
             if job.motion == nil {
                 renderedInput = job.input

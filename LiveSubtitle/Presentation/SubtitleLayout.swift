@@ -294,26 +294,61 @@ struct SubtitleLayout: Equatable, Sendable {
             .map(\.element)
         let historySegments = historyLimit == 0 ? [] : Array(historyCandidates.suffix(historyLimit))
 
-        let mainSlotTop = size.height * 0.58
+        let contentTop = size.height - inset
+        let defaultMainTop = size.height * 0.58
         let bottomSafeY = inset + statusMetrics.lineHeight + groupGap
-        let preferredMainLines = max(2, Int((size.height * 0.22 / mainMetrics.lineHeight).rounded(.down)))
-        let availableMainLines = max(
-            1,
-            Int(((mainSlotTop - bottomSafeY) / mainMetrics.lineHeight).rounded(.down))
+        let maximumFocusHeight = max(0, contentTop - bottomSafeY)
+        let minimumFocusSize = max(10.8, mainSize * 0.72)
+        let primaryGroup: DraftGroup
+        if let primary, let translation = primary.translationText, !translation.isEmpty {
+            primaryGroup = Self.fittedPrimaryGroup(
+                text: translation,
+                segmentID: primary.segmentID,
+                width: contentWidth,
+                preferredSize: mainSize,
+                minimumSize: minimumFocusSize,
+                maximumHeight: maximumFocusHeight
+            )
+        } else {
+            primaryGroup = DraftGroup(lines: [])
+        }
+        let primaryHeight = primaryGroup.lines.isEmpty
+            ? CGFloat(2) * mainMetrics.lineHeight
+            : primaryGroup.height
+        let reservedDraftSlotHeight = draftMetrics.lineHeight + groupGap
+        let primaryTop = min(
+            contentTop,
+            max(
+                defaultMainTop,
+                bottomSafeY + reservedDraftSlotHeight + primaryHeight
+            )
         )
-        let mainLineLimit = min(preferredMainLines, availableMainLines)
-        let mainSlotHeight = CGFloat(mainLineLimit) * mainMetrics.lineHeight
-        let draftTop = mainSlotTop - mainSlotHeight - groupGap
+        let primaryBottom = primaryTop - primaryHeight
+        let draftTop = primaryBottom - groupGap
 
         let hasSourceSlot = primary != nil && !input.translationOnly && !(primary?.sourceText.isEmpty ?? true)
-        let sourceLineLimit = 2
-        let sourceSlotBottom = mainSlotTop + groupGap
-        let sourceSlotTop = sourceSlotBottom + (hasSourceSlot
-            ? CGFloat(sourceLineLimit) * sourceMetrics.lineHeight
-            : 0)
-        let historyBottom = (hasSourceSlot ? sourceSlotTop : mainSlotTop) + groupGap
-        let historyTop = size.height - inset
-        let historyAvailable = max(0, historyTop - historyBottom)
+        let sourceSlotBottom = primaryTop + groupGap
+        let availableSourceHeight = max(0, contentTop - sourceSlotBottom)
+        let sourceLineLimit = min(
+            2,
+            Int((availableSourceHeight / sourceMetrics.lineHeight).rounded(.down))
+        )
+        let sourceGroup: DraftGroup
+        if hasSourceSlot, sourceLineLimit > 0, let primary {
+            sourceGroup = DraftGroup(lines: Self.wrap(
+                text: primary.sourceText,
+                role: .source,
+                segmentID: primary.segmentID,
+                fontSize: sourceSize,
+                width: contentWidth,
+                maximumLines: sourceLineLimit
+            ))
+        } else {
+            sourceGroup = DraftGroup(lines: [])
+        }
+        let sourceSlotTop = sourceSlotBottom + sourceGroup.height
+        let historyBottom = (sourceGroup.lines.isEmpty ? primaryTop : sourceSlotTop) + groupGap
+        let historyAvailable = max(0, contentTop - historyBottom)
 
         var positioned: [Line] = []
         var historyGroups: [DraftGroup] = []
@@ -348,7 +383,7 @@ struct SubtitleLayout: Equatable, Sendable {
             }
             selectedHistory = compactSelection
         }
-        var historyTopCursor = historyTop
+        var historyTopCursor = contentTop
         for group in selectedHistory {
             Self.position(
                 group,
@@ -358,16 +393,7 @@ struct SubtitleLayout: Equatable, Sendable {
             )
         }
 
-        if let primary, hasSourceSlot {
-            let sourceLines = Self.wrap(
-                text: primary.sourceText,
-                role: .source,
-                segmentID: primary.segmentID,
-                fontSize: sourceSize,
-                width: contentWidth,
-                maximumLines: sourceLineLimit
-            )
-            let sourceGroup = DraftGroup(lines: sourceLines)
+        if !sourceGroup.lines.isEmpty {
             var sourceTopCursor = sourceSlotBottom + sourceGroup.height
             Self.position(
                 sourceGroup,
@@ -377,16 +403,8 @@ struct SubtitleLayout: Equatable, Sendable {
             )
         }
 
-        if let primary, let translation = primary.translationText, !translation.isEmpty {
-            let primaryGroup = DraftGroup(lines: Self.wrap(
-                text: translation,
-                role: .translation,
-                segmentID: primary.segmentID,
-                fontSize: mainSize,
-                width: contentWidth,
-                maximumLines: mainLineLimit
-            ))
-            var primaryTopCursor = mainSlotTop
+        if !primaryGroup.lines.isEmpty {
+            var primaryTopCursor = primaryTop
             Self.position(
                 primaryGroup,
                 top: &primaryTopCursor,
@@ -790,6 +808,37 @@ struct SubtitleLayout: Equatable, Sendable {
             leading: leading,
             lineHeight: ceil(ascent + descent + leading) + 4
         )
+    }
+
+    private static func fittedPrimaryGroup(
+        text: String,
+        segmentID: UUID,
+        width: CGFloat,
+        preferredSize: CGFloat,
+        minimumSize: CGFloat,
+        maximumHeight: CGFloat
+    ) -> DraftGroup {
+        var fontSize = preferredSize
+        var group = DraftGroup(lines: wrap(
+            text: text,
+            role: .translation,
+            segmentID: segmentID,
+            fontSize: fontSize,
+            width: width,
+            maximumLines: .max
+        ))
+        while group.height > maximumHeight, fontSize > minimumSize + 0.01 {
+            fontSize = max(minimumSize, fontSize - 0.5)
+            group = DraftGroup(lines: wrap(
+                text: text,
+                role: .translation,
+                segmentID: segmentID,
+                fontSize: fontSize,
+                width: width,
+                maximumLines: .max
+            ))
+        }
+        return group
     }
 
     private static func historyGroup(

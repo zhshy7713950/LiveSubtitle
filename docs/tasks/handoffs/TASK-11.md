@@ -278,3 +278,48 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
 - 字幕“本地 ·”去除后的真机视觉结果待用户确认。
 - 真实 iPhone PiP 的滚动卡顿、单帧构建耗时、实际显示帧率和连续确认积压仍未通过真机指标验证。
 - G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证。
+
+---
+
+# TASK-11 动画 30 fps、帧耗时埋点与焦点换行交接
+
+- 基线 commit：`a41c3aa`。
+- 任务分支 / commit：`codex/pip-focus-ab`；本轮修改随本分支后续提交。
+- 前置报告：本文件上方“TASK-11 去除字幕‘本地 ·’来源前缀交接”。
+- 状态：待审查；已覆盖安装并启动到已连接 iPhone，帧耗时控制台采集等待用户复现。
+
+## 改动
+
+- 用户明确批准将确认／修订动画提升到 30 fps，并在真机采集帧耗时。为此经用户授权修改公共 `RuntimePolicy`，新增 `maximumAnimationRenderFPS = 30`；原 `maximumRenderFPS = 10` 继续约束静态重绘与 1 秒心跳，不把静止画面也提高到 30 fps。
+- `LiveSubtitle/Presentation/SubtitleRenderer.swift`：动画期间按 30 fps 调度下一帧，静态重绘继续按 10 fps；`SubtitleFrame` 保存实际 `frameRate`，视频样本 duration 与当前帧类型一致；PTS 继续严格单调。帧调度仍按上一帧计划时刻加间隔，构建耗时不会累计拖低帧率，且计算中只保留最新快照。
+- 新增 `LiveSubtitle/Presentation/SubtitleFrameTiming.swift`：每帧记录 `buildNanoseconds`、`enqueueNanoseconds`、`intervalNanoseconds` 和 `scheduledLagNanoseconds`，并附带静态／确认／修订／迟到历史类型。指标只含数值和枚举，不含字幕正文、源文、密钥或会话标识。
+- 默认通过 `OSSignposter`（subsystem `com.zhshy7713950.LiveSubtitle`，category `SubtitleFrameTiming`，事件 `subtitle_frame`）输出，供 Instruments 采集；调试启动参数 `--frame-metrics` 还会把 `SUBTITLE_FRAME_METRIC ...` 写到标准输出。普通启动不写控制台，不落盘。
+- `buildNanoseconds` 覆盖布局缓存查询、动画布局插值、CoreText 栅格化和样本缓冲创建；`enqueueNanoseconds` 覆盖显示层入队；`intervalNanoseconds` 是相邻成功入队间隔；`scheduledLagNanoseconds` 是实际开始构建相对计划时刻的滞后。这些指标不包含 AVKit 真正显示到屏幕的时间、GPU 合成或系统丢帧，不能替代 Instruments／显示链路证据。
+- `LiveSubtitle/Presentation/SubtitleLayout.swift`：删除焦点最多 2 行的固定限制。焦点译文按实际宽度完整换行，不再用省略号截断；需要更多行时优先占用垂直空间，并固定为下方待确认区预留一行空间，空间不足时依次压缩原文与历史区域。
+- 焦点文本超过全部可用高度时才逐步缩小字号，最低到 10.8 或原字号的 72%（取较大值）；不会重新引入省略号。极端到物理空间仍放不下的文本仍可能越界，正常分段长度与本次小屏回归覆盖范围内完整可见。
+- `LiveSubtitleTests/Presentation/SubtitleLayoutTests.swift`：新增小屏焦点多行回归，验证 320×180 下焦点至少 3 行、正文逐字保留、无省略号、不压状态行、可见草稿不压焦点；新增帧耗时与 30 fps 回归，验证构建／入队／帧间隔／调度滞后均有数值，动画样本 30 fps、静态样本 10 fps。
+- 动画节奏、连续确认、突发确认和 clear 回归均改为 30 fps 步进；`SubtitleLayoutTests` 由 31 项增至 33 项。
+
+## 验证
+
+| 命令或设备步骤 | 环境 / 用例数 | 结果 | 未通过原因 |
+| --- | --- | --- | --- |
+| `TASK11_HOST_CHECK` 同源行为检查 | Swift 6 严格并发、warnings-as-errors；33 项 | 通过；连续 5 轮通过 | 不执行真实 AVKit／设备行为 |
+| `./scripts/test.sh '<simulator-UDID>' -parallel-testing-enabled NO -only-testing:LiveSubtitleTests CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-` | iOS 27.3 模拟器 / iPhone 17；31 suites / 266 tests | 266 项全部通过 | 模拟器行为证据，不代替真机观感 |
+| `./scripts/verify.sh` | 文档、plist、工程、device-debug、device-release、simulator-tests | 退出码 0，全部通过 | 构建证据，不代替行为测试或 G0 |
+| 自动开发签名真机 Debug 构建 | 已连接 iPhone 17 Pro；`DEVELOPMENT_TEAM` 使用现有本地配置 | 构建成功；`codesign --verify --deep --strict` 通过 | 构建与签名证据 |
+| `xcrun devicectl device install app` | 同一已连接设备；本轮构建包 | 覆盖安装成功 | 安装证据 |
+| `xcrun devicectl device process launch --console ... -- --frame-metrics` | 同一设备；帧耗时控制台采集 | 启动成功，等待应用终止以汇总指标 | 尚未取得用户复现后的帧耗时数据 |
+
+## 契约请求
+
+- 本轮经用户明确批准修改了 `LiveSubtitle/Contracts/RuntimePolicy.swift`：新增 `maximumAnimationRenderFPS = 30`。请集成人确认并保留该公共参数。
+- 请集成人同步正式方案 `docs/development-spec.md` §12.1：静止刷新／心跳保持 10 fps，1500 ms 确认与修订动画使用 30 fps；说明帧耗时指标只覆盖构建与入队，不冒充 AVKit 显示耗时。
+- 请同步焦点可读性规则：焦点译文不得因行数上限显示省略号，应优先换行并占用所需垂直空间。
+
+## 未验证与已知问题
+
+- 真实 iPhone PiP 上 30 fps 动画的实际观感、帧耗时分布、调度滞后、连续确认是否仍积压，待用户复现后读取控制台／Instruments 数据。
+- 尚未记录 AVKit 实际显示帧率、屏幕呈现延迟和系统丢帧；`--frame-metrics` 只提供应用侧构建、入队和入队间隔。
+- 极端超长焦点在最小字号下仍超过物理可用高度时没有分页或滚动兜底；当前不截断为省略号，该边界不在本轮小屏回归范围内。
+- G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证。

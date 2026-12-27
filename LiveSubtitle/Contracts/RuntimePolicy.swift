@@ -34,6 +34,7 @@ enum RuntimePolicy {
     static let sseEventByteLimit = 64 * 1_024
     static let responseByteLimit = 256 * 1_024
     static let maximumRenderFPS = 10
+    static let maximumAnimationRenderFPS = 30
     static let captureForegroundPollInterval: Duration = .milliseconds(50)
     static let pipReadinessTimeout: Duration = .seconds(3)
     static let pipReadinessPollInterval: Duration = .milliseconds(50)

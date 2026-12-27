@@ -589,6 +589,73 @@ private func checkLongDraftUsesDraftAreaWithoutOverlappingStatus() throws {
     )
 }
 
+private func checkSmallFocusWrapsWithoutEllipsis() throws {
+    let size = CGSize(width: 320, height: 180)
+    let identity = task11Identity()
+    let focusID = UUID()
+    let focusText = String(repeating: "焦点译文完整显示", count: 10)
+    let focus = task11PresentationSegment(
+        id: focusID,
+        source: "A long settled sentence.",
+        translation: focusText,
+        stability: .final,
+        start: 0
+    )
+    let draft = task11PresentationSegment(
+        id: UUID(),
+        source: "Draft sentence.",
+        translation: "下一句待确认内容",
+        stability: .provisional,
+        isFinal: true,
+        start: 1_000
+    )
+    let layout = SubtitleLayout(
+        snapshot: SubtitleSnapshot(
+            identity: identity,
+            segments: [focus, draft],
+            displayCount: 3,
+            displayStyle: .translationOnly,
+            effectiveMode: .local,
+            status: .processingSlowly
+        ),
+        size: size
+    )
+    let focusLines = layout.lines.filter {
+        $0.role == .translation && $0.segmentID == focusID
+    }
+    let status = try task11Value(layout.lines.first { $0.role == .status })
+
+    try task11Require(focusLines.count >= 3, "a small PiP kept the focus in only two lines")
+    try task11Require(
+        focusLines.map(\.text).joined() == focusText,
+        "a small PiP lost focus translation text while wrapping"
+    )
+    try task11Require(
+        focusLines.allSatisfy { !$0.text.hasSuffix("…") },
+        "focus translation was truncated with an ellipsis instead of wrapping"
+    )
+    try task11Require(
+        focusLines.allSatisfy { $0.fontSize >= 10.8 },
+        "wrapping shrank focus translation below a readable size"
+    )
+    try task11Require(
+        focusLines.last?.baseline.y ?? -.infinity > status.baseline.y,
+        "wrapped focus translation overlapped the status line"
+    )
+    for pair in zip(focusLines, focusLines.dropFirst()) {
+        try task11Require(
+            pair.0.baseline.y > pair.1.baseline.y,
+            "wrapped focus lines overlapped or reversed order"
+        )
+    }
+    if let firstDraft = layout.lines.first(where: { $0.role == .draft }) {
+        try task11Require(
+            firstDraft.baseline.y < (focusLines.last?.baseline.y ?? .infinity),
+            "a visible draft overlapped the wrapped focus translation"
+        )
+    }
+}
+
 private func task11TranslatedLines(
     _ layout: SubtitleLayout,
     segmentID: UUID
@@ -878,6 +945,7 @@ func runSubtitleLayoutChecks() throws {
     try checkBilingualSourceStaysAbovePrimaryAndTranslationOnlyOmitsIt()
     try checkDisplayCountPreservesPrimaryAndDraftWithoutScrolling()
     try checkLongDraftUsesDraftAreaWithoutOverlappingStatus()
+    try checkSmallFocusWrapsWithoutEllipsis()
     try checkConfirmationMotionScrollsAllThreeStagesContinuously()
     try checkRevisionMotionFadesUpWithoutDuplicatingHistory()
     try checkLateHistoryConfirmationOnlyAnimatesHistory()
@@ -901,8 +969,12 @@ final class Task11Clock: MonotonicClock, Sendable {
     }
 
     func advance(toMilliseconds milliseconds: UInt64) {
+        advance(toNanoseconds: milliseconds * 1_000_000)
+    }
+
+    func advance(toNanoseconds nanoseconds: UInt64) {
         let resumed = state.withLock { state in
-            state.ticks = milliseconds * 1_000_000
+            state.ticks = nanoseconds
             let ready = state.waiters.filter { $0.value.deadline <= state.ticks }
             for id in ready.keys { state.waiters.removeValue(forKey: id) }
             return Array(ready.values.map(\.continuation))
@@ -928,6 +1000,18 @@ final class Task11Clock: MonotonicClock, Sendable {
             continuation?.resume(throwing: CancellationError())
         }
         try Task.checkCancellation()
+    }
+}
+
+final class Task11TimingRecorder: SubtitleFrameTimingRecording, Sendable {
+    private let state = Mutex<[SubtitleFrameTiming]>([])
+
+    func record(_ timing: SubtitleFrameTiming) {
+        state.withLock { $0.append(timing) }
+    }
+
+    func snapshot() -> [SubtitleFrameTiming] {
+        state.withLock { $0 }
     }
 }
 
@@ -972,6 +1056,31 @@ func task11WaitUntilOrTimeout(
         await Task.yield()
     }
     return predicate()
+}
+
+@MainActor
+private func task11AdvanceMotionFrame(
+    clock: Task11Clock,
+    output: Task11FrameOutput,
+    step: UInt64,
+    expectedFrames: Int
+) async throws {
+    let fps = UInt64(max(RuntimePolicy.maximumAnimationRenderFPS, 1))
+    let interval = (1_000_000_000 + fps - 1) / fps
+    let nanoseconds = step * interval
+    clock.advance(toNanoseconds: nanoseconds)
+    let reached = await task11WaitUntilOrTimeout {
+        output.frames.count >= expectedFrames
+    }
+    try task11Require(
+        reached,
+        "an animation frame did not arrive at step \(step)"
+    )
+    await task11Yield()
+    try task11Require(
+        output.frames.count == expectedFrames,
+        "animation step \(step) produced \(output.frames.count) frames instead of \(expectedFrames)"
+    )
 }
 
 @MainActor
@@ -1261,11 +1370,14 @@ actor Task11DelayedFrameBuilder: SubtitleFrameBuilding {
         size: CGSize,
         presentationTimeStamp: CMTime
     ) async throws -> SubtitleFrame {
-        let nowMilliseconds = clock.now().uptimeNanoseconds / 1_000_000
-        clock.advance(toMilliseconds: nowMilliseconds + delayMilliseconds)
+        let now = clock.now().uptimeNanoseconds
+        clock.advance(toNanoseconds: now + delayMilliseconds * 1_000_000)
         return try SubtitleFrame(
             layout: SubtitleLayout(input: input, motion: motion, size: size),
-            presentationTimeStamp: presentationTimeStamp
+            presentationTimeStamp: presentationTimeStamp,
+            frameRate: motion == nil
+                ? RuntimePolicy.maximumRenderFPS
+                : RuntimePolicy.maximumAnimationRenderFPS
         )
     }
 }
@@ -1310,7 +1422,7 @@ private func checkFrameBuildingUsesSingleSerializedWorker() async throws {
 private func checkMotionCadenceSurvivesBuildTime() async throws {
     let clock = Task11Clock()
     let output = Task11FrameOutput()
-    let builder = Task11DelayedFrameBuilder(clock: clock, delayMilliseconds: 40)
+    let builder = Task11DelayedFrameBuilder(clock: clock, delayMilliseconds: 10)
     let size = CGSize(width: 480, height: 270)
     let renderer = SubtitleRenderer(
         output: output,
@@ -1337,18 +1449,97 @@ private func checkMotionCadenceSurvivesBuildTime() async throws {
     await task11WaitUntil { output.frames.count == 1 }
     task11Present(renderer, task11Snapshot(segments: [first, second], identity: identity))
 
-    clock.advance(toMilliseconds: 100)
-    let renderedAt100 = await task11WaitUntilOrTimeout { output.frames.count == 2 }
+    clock.advance(toMilliseconds: 33)
+    await task11Yield()
+    try task11Require(output.frames.count == 1, "animation exceeded the 30 fps limit")
+
+    clock.advance(toMilliseconds: 34)
+    let renderedAt34 = await task11WaitUntilOrTimeout { output.frames.count == 2 }
     try task11Require(
-        renderedAt100,
-        "frame-build time delayed the next animation frame past the 100 ms cadence"
+        renderedAt34,
+        "frame-build time delayed the next animation frame past the 30 fps cadence"
     )
 
-    clock.advance(toMilliseconds: 200)
-    let renderedAt200 = await task11WaitUntilOrTimeout { output.frames.count == 3 }
+    clock.advance(toMilliseconds: 67)
+    let renderedAt67 = await task11WaitUntilOrTimeout { output.frames.count == 3 }
     try task11Require(
-        renderedAt200,
-        "slow frame builds accumulated into a lower-than-10-fps animation cadence"
+        renderedAt67,
+        "slow frame builds accumulated into a lower-than-30-fps animation cadence"
+    )
+    await task11Yield()
+    try task11Require(output.frames.count == 3, "animation produced catch-up frames at one clock step")
+}
+
+@MainActor
+private func checkFrameTimingRecordsBuildEnqueueAndCadence() async throws {
+    let clock = Task11Clock()
+    let output = Task11FrameOutput()
+    let timing = Task11TimingRecorder()
+    let builder = Task11DelayedFrameBuilder(clock: clock, delayMilliseconds: 12)
+    let renderer = SubtitleRenderer(
+        output: output,
+        clock: clock,
+        builder: builder,
+        timingRecorder: timing
+    )
+    let identity = task11Identity()
+    let first = task11PresentationSegment(
+        id: UUID(),
+        source: "First.",
+        translation: "第一句",
+        stability: .final,
+        start: 0
+    )
+    let second = task11PresentationSegment(
+        id: UUID(),
+        source: "Second.",
+        translation: "第二句",
+        stability: .final,
+        start: 1_000
+    )
+    task11Present(renderer, task11Snapshot(segments: [first], identity: identity))
+    await task11WaitUntil { output.frames.count == 1 }
+    task11Present(renderer, task11Snapshot(segments: [first, second], identity: identity))
+    try await task11AdvanceMotionFrame(
+        clock: clock,
+        output: output,
+        step: 1,
+        expectedFrames: 2
+    )
+    try await task11AdvanceMotionFrame(
+        clock: clock,
+        output: output,
+        step: 2,
+        expectedFrames: 3
+    )
+
+    let samples = timing.snapshot()
+    let animationSamples = samples.filter { $0.kind == .confirmation }
+    try task11Require(samples.count == 3, "frame timing did not record every emitted frame")
+    try task11Require(samples[0].kind == nil, "the static priming frame was mislabeled as motion")
+    try task11Require(animationSamples.count == 2, "animation frames did not carry their motion kind")
+    try task11Require(
+        samples.allSatisfy { $0.buildNanoseconds >= 12_000_000 },
+        "frame timing did not include rasterization build time"
+    )
+    try task11Require(
+        animationSamples.allSatisfy {
+            guard let interval = $0.intervalNanoseconds else { return false }
+            return (30_000_000...40_000_000).contains(interval)
+        },
+        "frame timing did not report the 30 fps animation interval"
+    )
+    try task11Require(
+        animationSamples.allSatisfy { $0.scheduledLagNanoseconds < 5_000_000 },
+        "frame timing reported unexpected scheduling lag"
+    )
+    try task11Require(output.frames[0].frameRate == RuntimePolicy.maximumRenderFPS,
+                      "static frame metadata did not retain the 10 fps cap")
+    try task11Require(
+        output.frames.dropFirst().allSatisfy {
+            $0.frameRate == RuntimePolicy.maximumAnimationRenderFPS
+        },
+        "animation frame metadata did not use the 30 fps cadence"
     )
 }
 
@@ -1423,22 +1614,26 @@ private func checkConfirmationUsesSlowBoundedMotion() async throws {
     task11Present(renderer, fromSnapshot)
     await task11WaitUntil { output.frames.count == 1 }
     task11Present(renderer, toSnapshot)
-    clock.advance(toMilliseconds: 99)
+    clock.advance(toMilliseconds: 33)
     await task11Yield()
-    try task11Require(output.frames.count == 1, "motion frames exceeded the 10 fps limit")
+    try task11Require(output.frames.count == 1, "motion frames exceeded the 30 fps limit")
 
     var expectedFrameCount = 1
     var pendingBaselines: [CGFloat] = [fromPending.baseline.y]
-    for milliseconds in stride(from: 100, through: 1_500, by: 100) {
-        clock.advance(toMilliseconds: UInt64(milliseconds))
+    for step in 1...45 {
         expectedFrameCount += 1
-        await task11WaitUntil { output.frames.count == expectedFrameCount }
+        try await task11AdvanceMotionFrame(
+            clock: clock,
+            output: output,
+            step: UInt64(step),
+            expectedFrames: expectedFrameCount
+        )
         let moving = try task11Value(output.visibleFrame).layout
         let line = try task11Value(
             task11TranslatedLines(moving, segmentID: pendingID).first
         )
         pendingBaselines.append(line.baseline.y)
-        if milliseconds == 600 {
+        if step == 18 {
             try task11Require(line.baseline.y > fromPending.baseline.y &&
                                 line.baseline.y < targetPending.baseline.y,
                               "the slow confirmation finished too early or jumped")
@@ -1449,10 +1644,10 @@ private func checkConfirmationUsesSlowBoundedMotion() async throws {
         .map { abs($1 - $0) }
         .max() ?? 0
     try task11Require(
-        travel > 0 && largestStep <= travel * 0.14,
-        "one 100 ms animation frame moved too far and made the scroll visibly jump"
+        travel > 0 && largestStep <= travel * 0.07,
+        "one 34 ms animation frame moved too far and made the scroll visibly jump"
     )
-    try task11Require(output.frames.count <= 17,
+    try task11Require(output.frames.count <= 47,
                       "one confirmation produced an unbounded number of frames")
     let final = try task11Value(output.visibleFrame).layout
     let finalPending = try task11Value(
@@ -1466,11 +1661,11 @@ private func checkConfirmationUsesSlowBoundedMotion() async throws {
                           "animated frames reused a presentation timestamp")
     }
 
-    clock.advance(toMilliseconds: 2_400)
+    clock.advance(toMilliseconds: 2_500)
     await task11Yield()
     try task11Require(output.frames.count == expectedFrameCount,
                       "motion continued after reaching its target")
-    clock.advance(toMilliseconds: 2_500)
+    clock.advance(toMilliseconds: 2_501)
     await task11WaitUntil { output.frames.count == expectedFrameCount + 1 }
 }
 
@@ -1587,14 +1782,25 @@ private func checkMidMotionConfirmationReachesFocusBeforeNext() async throws {
     task11Present(renderer, snapshot([first, secondDraft]))
     await task11WaitUntil { output.frames.count == 1 }
     task11Present(renderer, snapshot([first, secondFinal]))
-    for milliseconds in stride(from: 100, through: 300, by: 100) {
-        clock.advance(toMilliseconds: UInt64(milliseconds))
-        await task11WaitUntil { output.frames.count == Int(milliseconds / 100) + 1 }
+    var expectedFrames = 1
+    for step in 1...10 {
+        expectedFrames += 1
+        try await task11AdvanceMotionFrame(
+            clock: clock,
+            output: output,
+            step: UInt64(step),
+            expectedFrames: expectedFrames
+        )
     }
     task11Present(renderer, snapshot([first, secondFinal, third]))
-    for milliseconds in stride(from: 400, through: 1_500, by: 100) {
-        clock.advance(toMilliseconds: UInt64(milliseconds))
-        await task11WaitUntil { output.frames.count == Int(milliseconds / 100) + 1 }
+    for step in 11...45 {
+        expectedFrames += 1
+        try await task11AdvanceMotionFrame(
+            clock: clock,
+            output: output,
+            step: UInt64(step),
+            expectedFrames: expectedFrames
+        )
     }
     let atSecondFocus = try task11Value(output.visibleFrame).layout
     try task11Require(
@@ -1602,11 +1808,16 @@ private func checkMidMotionConfirmationReachesFocusBeforeNext() async throws {
         "a newer confirmation skipped the sentence that was still moving into focus"
     )
 
-    for milliseconds in stride(from: 1_600, through: 3_000, by: 100) {
-        clock.advance(toMilliseconds: UInt64(milliseconds))
-        await task11WaitUntil { output.frames.count == Int(milliseconds / 100) + 1 }
+    for step in 46...90 {
+        expectedFrames += 1
+        try await task11AdvanceMotionFrame(
+            clock: clock,
+            output: output,
+            step: UInt64(step),
+            expectedFrames: expectedFrames
+        )
     }
-    try task11Require(output.frames.count <= 33,
+    try task11Require(output.frames.count <= 92,
                       "queued confirmations produced an unbounded number of frames")
     let final = try task11Value(output.visibleFrame).layout
     let finalThird = try task11Value(final.lines.first { $0.role == .translation })
@@ -1660,9 +1871,15 @@ private func checkBurstConfirmationsEachReachFocus() async throws {
     await task11WaitUntil { output.frames.count == 1 }
     task11Present(renderer, snapshot([first, second, third]))
 
-    for milliseconds in stride(from: 100, through: 1_500, by: 100) {
-        clock.advance(toMilliseconds: UInt64(milliseconds))
-        await task11WaitUntil { output.frames.count == Int(milliseconds / 100) + 1 }
+    var expectedFrames = 1
+    for step in 1...45 {
+        expectedFrames += 1
+        try await task11AdvanceMotionFrame(
+            clock: clock,
+            output: output,
+            step: UInt64(step),
+            expectedFrames: expectedFrames
+        )
     }
     let atSecondFocus = try task11Value(output.visibleFrame).layout
     try task11Require(
@@ -1670,9 +1887,14 @@ private func checkBurstConfirmationsEachReachFocus() async throws {
         "a burst of final segments sent the middle sentence straight to history"
     )
 
-    for milliseconds in stride(from: 1_600, through: 3_000, by: 100) {
-        clock.advance(toMilliseconds: UInt64(milliseconds))
-        await task11WaitUntil { output.frames.count == Int(milliseconds / 100) + 1 }
+    for step in 46...90 {
+        expectedFrames += 1
+        try await task11AdvanceMotionFrame(
+            clock: clock,
+            output: output,
+            step: UInt64(step),
+            expectedFrames: expectedFrames
+        )
     }
     let final = try task11Value(output.visibleFrame).layout
     try task11Require(
@@ -1683,7 +1905,7 @@ private func checkBurstConfirmationsEachReachFocus() async throws {
         final.lines.contains { $0.segmentID == secondID && $0.role == .historyTranslation },
         "a focused burst sentence did not move into history afterward"
     )
-    try task11Require(output.frames.count <= 33,
+    try task11Require(output.frames.count <= 92,
                       "a burst of confirmations queued an unbounded number of frames")
 }
 
@@ -1710,9 +1932,15 @@ private func checkClearCancelsActiveMotion() async throws {
     task11Present(renderer, task11Snapshot(segments: [first], identity: identity))
     await task11WaitUntil { output.frames.count == 1 }
     task11Present(renderer, task11Snapshot(segments: [first, second], identity: identity))
-    for milliseconds in stride(from: 100, through: 300, by: 100) {
-        clock.advance(toMilliseconds: UInt64(milliseconds))
-        await task11WaitUntil { output.frames.count == Int(milliseconds / 100) + 1 }
+    var expectedFrames = 1
+    for step in 1...3 {
+        expectedFrames += 1
+        try await task11AdvanceMotionFrame(
+            clock: clock,
+            output: output,
+            step: UInt64(step),
+            expectedFrames: expectedFrames
+        )
     }
     let framesBeforeClear = output.frames.count
     renderer.clear()
@@ -1727,6 +1955,7 @@ func runSubtitleRendererChecks() async throws {
     try checkTimebaseStartsOnceUntilFlush()
     try await checkDisplayChangesDoNotRestartPipeline()
     try await checkFrameCoalescingAndPTS()
+    try await checkFrameTimingRecordsBuildEnqueueAndCadence()
     try await checkUnchangedFramesUseBoundedHeartbeat()
     try await checkClearRemovesFramesAndCancelsOldWork()
     try await checkRenderFailureStopsRetries()
@@ -1801,6 +2030,9 @@ struct SubtitleLayoutTests {
     @Test func testLongDraftUsesDraftAreaWithoutOverlappingStatus() throws {
         try checkLongDraftUsesDraftAreaWithoutOverlappingStatus()
     }
+    @Test func testSmallFocusWrapsWithoutEllipsis() throws {
+        try checkSmallFocusWrapsWithoutEllipsis()
+    }
     @Test func testConfirmationMotionScrollsAllThreeStagesContinuously() throws {
         try checkConfirmationMotionScrollsAllThreeStagesContinuously()
     }
@@ -1814,6 +2046,9 @@ struct SubtitleLayoutTests {
         try await checkDisplayChangesDoNotRestartPipeline()
     }
     @Test @MainActor func testFrameCoalescingAndPTS() async throws { try await checkFrameCoalescingAndPTS() }
+    @Test @MainActor func testFrameTimingRecordsBuildEnqueueAndCadence() async throws {
+        try await checkFrameTimingRecordsBuildEnqueueAndCadence()
+    }
     @Test @MainActor func testUnchangedFramesUseBoundedHeartbeat() async throws {
         try await checkUnchangedFramesUseBoundedHeartbeat()
     }
