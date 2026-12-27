@@ -177,7 +177,7 @@ func testCloudMutationsAreSerialized() async throws {
     await cloud.load()
     await rig.session.suspendNextWillChange()
     cloud.keyInput = "test-key-new"
-    let replacement = Task { await cloud.replaceKey() }
+    let replacement = Task { await cloud.saveProfile() }
     try await featureEventually("first mutation did not reach barrier") {
         rig.log.values.contains("willChange")
     }
@@ -205,14 +205,14 @@ func testCloudFailureOrderKeepsKeyAndRevisionConsistent() async throws {
 
     await rig.preferences.failNext("saveProfile")
     cloud.keyInput = "test-key-new"
-    await cloud.replaceKey()
+    await cloud.saveProfile()
     var key = try await rig.credentials.readKey(profileID: profile.id)
     try featureRequire(key == "test-key", "Key changed even though its new revision could not be saved")
     try featureRequire(cloud.profiles.first?.revision == 1, "failed profile save changed revision unexpectedly")
 
     await rig.credentials.failNext("replaceKey")
     cloud.keyInput = "test-key-new"
-    await cloud.replaceKey()
+    await cloud.saveProfile()
     key = try await rig.credentials.readKey(profileID: profile.id)
     try featureRequire(key == "test-key", "failed Key replacement changed the stored Key")
     try featureRequire(cloud.profiles.first?.revision == 2, "recoverable profile-first order did not preserve revision before Key failure")

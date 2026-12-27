@@ -79,11 +79,20 @@ final class CloudSettingsViewModel: ObservableObject {
 
     func saveProfile() async {
         guard let draft = validatedProfile() else { return }
+        let key = keyInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let isNewSelection = selectedProfileID == nil || currentPreferences?.selectedCloudProfileID != draft.id
         let succeeded = await performMutation {
             try await self.preferences.saveProfile(draft)
             if isNewSelection {
                 try await self.saveSelection(draft.id)
+            }
+            if !key.isEmpty {
+                do {
+                    try await self.credentials.replaceKey(key, profileID: draft.id)
+                } catch {
+                    self.selectedProfileID = draft.id
+                    throw error
+                }
             }
         }
         guard succeeded else { return }
@@ -91,28 +100,7 @@ final class CloudSettingsViewModel: ObservableObject {
         await reloadProfiles()
         showSelectedProfile()
         await refreshKeyState()
-        message = "配置已保存，AI 仍保持本地，需手动启用"
-    }
-
-    func replaceKey() async {
-        guard let profile = selectedProfile else {
-            message = "请先保存并选择 AI 配置"
-            return
-        }
-        let key = keyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            message = "请输入新的 API Key"
-            return
-        }
-        let succeeded = await performMutation {
-            try await self.preferences.saveProfile(profile)
-            try await self.credentials.replaceKey(key, profileID: profile.id)
-        }
-        guard succeeded else { return }
-        keyInput = ""
-        await reloadProfiles()
-        await refreshKeyState()
-        message = "Key 已替换，AI 仍保持本地"
+        message = key.isEmpty ? "配置已保存，API Key 未更改" : "配置和 API Key 已保存，需手动启用 AI"
     }
 
     func deleteKey() async {

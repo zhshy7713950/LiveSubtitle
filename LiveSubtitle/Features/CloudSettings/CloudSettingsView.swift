@@ -35,7 +35,12 @@ struct CloudSettingsView: View {
                 SecureField("API Key", text: $viewModel.keyInput)
                     .textContentType(.password)
                 if viewModel.hasStoredKey {
-                    Text("Key 已保存；输入新值可替换，界面不会显示原 Key。")
+                    Text("API Key 已保存。留空保留原 Key，填写新值后点击“保存配置”即可更新。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                if !viewModel.hasStoredKey {
+                    Text("点击“保存配置”时，API Key 会一起存入本机钥匙串。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -47,9 +52,6 @@ struct CloudSettingsView: View {
             Section {
                 Button("保存配置") {
                     Task { await viewModel.saveProfile() }
-                }
-                Button("替换 Key") {
-                    Task { await viewModel.replaceKey() }
                 }
                 Button("删除 Key", role: .destructive) {
                     Task { await viewModel.deleteKey() }
@@ -76,6 +78,7 @@ struct CloudSettingsView: View {
                 Text("测试只发送固定的无敏感短句，不会发送当前字幕。")
             }
         }
+        .disabled(viewModel.isMutating)
         .navigationTitle("AI 设置")
         .task { await viewModel.load() }
         .confirmationDialog("删除当前配置和对应 Key？", isPresented: $confirmsProfileDeletion) {

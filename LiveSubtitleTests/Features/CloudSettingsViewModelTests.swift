@@ -30,13 +30,16 @@ func testCloudSaveIsNotEnableAI() async throws {
     try featureRequire(!rig.log.values.contains("restoreAI"), "saving restored AI")
     try featureRequire(!rig.log.values.contains("selectMode.ai"), "saving enabled AI")
 
+    let id = cloud.profiles[0].id
+    try featureRequire(try await rig.credentials.readKey(profileID: id) == "test-key", "initial save lost Key")
+    try featureRequire(cloud.keyInput.isEmpty && cloud.hasStoredKey, "missing Key confirmation")
     cloud.keyInput = "   "
-    await cloud.replaceKey()
-    try featureRequire(await rig.credentials.hasKey(profileID: cloud.profiles[0].id) == false, "blank Key reached storage")
-    cloud.keyInput = "test-key"
-    await cloud.replaceKey()
-    try featureRequire(await rig.credentials.hasKey(profileID: cloud.profiles[0].id), "valid Key was not stored")
-    try featureRequire(cloud.profiles.first?.revision == 2, "Key replacement did not advance profile revision")
+    await cloud.saveProfile()
+    try featureRequire(try await rig.credentials.readKey(profileID: id) == "test-key", "blank input overwrote Key")
+    cloud.keyInput = "test-key-new"
+    await cloud.saveProfile()
+    try featureRequire(try await rig.credentials.readKey(profileID: id) == "test-key-new", "replacement was not stored")
+    try featureRequire(cloud.profiles.first?.revision == 3, "Key replacement did not advance profile revision")
     try featureRequire(cloud.keyInput.isEmpty, "Key input remained visible after replacement")
     try featureRequire(cloud.hasStoredKey, "stored Key state was not exposed without exposing the Key")
     try featureRequire(!rig.log.values.contains("restoreAI"), "Key replacement restored AI")
@@ -74,7 +77,7 @@ func testCloudMutationOrder() async throws {
 
     rig.log.reset()
     cloud.keyInput = "test-key"
-    await cloud.replaceKey()
+    await cloud.saveProfile()
     try featureRequire(rig.log.values == ["cancelConnectionTest", "willChange", "saveProfile", "replaceKey", "didChange"], "Key replacement mutation order was wrong")
     try featureRequire(cloud.profiles.first(where: { $0.id == second.id })?.revision == 3, "Key replacement did not increment revision")
 
