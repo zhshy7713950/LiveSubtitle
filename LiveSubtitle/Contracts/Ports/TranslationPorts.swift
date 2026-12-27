@@ -14,6 +14,7 @@ protocol ConnectionTesting: Sendable {
 
 protocol TranslationScheduling: Sendable {
     func start(identity: SessionIdentity, config: SessionConfig, profile: CloudProfile?) async throws -> AsyncStream<SchedulingEvent>
+    func resetContext() async
     func submit(_ segment: CaptionSegment) async
     /// Remove job references and revision indexes when the store evicts a segment.
     func retainOnly(segmentIDs: Set<UUID>) async

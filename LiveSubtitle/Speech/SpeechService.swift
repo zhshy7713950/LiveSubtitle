@@ -79,7 +79,8 @@ actor SpeechService: SpeechRecognizing {
 
     func start(
         input: AsyncStream<AudioSourceEvent>,
-        source: LanguageIdentifier
+        source: LanguageIdentifier,
+        topicHint: String? = nil
     ) async throws -> AsyncStream<SpeechEvent> {
         guard !isActive, !isStarting, !isStopping else { throw FailureCode.unavailable }
         isStarting = true

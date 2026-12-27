@@ -40,7 +40,7 @@ actor IntegrationSpeech: SpeechRecognizing {
         AudioFormat(sampleRate: 16_000, channels: 1,
             pcm: .init(sampleFormat: .float32, isInterleaved: true, isBigEndian: false, bytesPerFrame: 4))
     }
-    func start(input: AsyncStream<AudioSourceEvent>, source: LanguageIdentifier) async throws -> AsyncStream<SpeechEvent> {
+    func start(input: AsyncStream<AudioSourceEvent>, source: LanguageIdentifier, topicHint: String?) async throws -> AsyncStream<SpeechEvent> {
         generation &+= 1
         let token = generation
         let streamIndex = startCount

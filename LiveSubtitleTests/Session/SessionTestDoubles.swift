@@ -164,7 +164,7 @@ actor FakeSpeechRecognizing: SpeechRecognizing {
         )
     }
 
-    func start(input: AsyncStream<AudioSourceEvent>, source: LanguageIdentifier) async throws -> AsyncStream<SpeechEvent> {
+    func start(input: AsyncStream<AudioSourceEvent>, source: LanguageIdentifier, topicHint: String?) async throws -> AsyncStream<SpeechEvent> {
         startCount += 1
         return events.makeStream()
     }
@@ -195,6 +195,7 @@ struct SchedulerModeCall: Sendable {
 }
 
 actor FakeTranslationScheduling: TranslationScheduling {
+    func resetContext() async {}
     private let events = SessionStreamBox<SchedulingEvent>()
     private(set) var startIdentities: [SessionIdentity] = []
     private(set) var startProfiles: [CloudProfile?] = []

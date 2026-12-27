@@ -13,7 +13,11 @@ enum RuntimePolicy {
     static let aiFirstTextTimeout: Duration = .seconds(3)
     static let aiAutomaticRetryLimit = 0
     static let aiSubmissionInterval: Duration = .milliseconds(800)
-    static let aiProvisionalRequestLimit = 2
+    static let aiProvisionalRequestLimit = 0
+    static let aiContextSegmentLimit = 3
+    static let aiContextCharacterLimit = 600
+    static let aiContextSilenceReset: Duration = .seconds(5)
+    static let topicHintCharacterLimit = 200
     static let aiFinalRequestLimit = 1
     static let sourceCharacterLimit = 120
     static let translationCharacterLimit = 800

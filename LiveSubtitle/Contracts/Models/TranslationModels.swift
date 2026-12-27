@@ -1,5 +1,10 @@
 import Foundation
 
+struct TranslationContextEntry: Sendable, Equatable {
+    let sourceText: String
+    let translatedText: String?
+}
+
 struct TranslationJob: Sendable {
     let jobID: UUID
     let identity: SessionIdentity
@@ -13,6 +18,8 @@ struct TranslationJob: Sendable {
     let cloudProfile: CloudProfile?
     let createdAt: MonotonicInstant
     let deadline: MonotonicInstant
+    var context: [TranslationContextEntry] = []
+    var topicHint: String? = nil
 }
 
 struct TranslationUpdate: Sendable {
@@ -54,4 +61,5 @@ struct AppPreferences: Codable, Sendable, Equatable {
     let requestedMode: RequestedMode
     let selectedCloudProfileID: UUID?
     let display: DisplayPreferences
+    var topicHint: String? = nil
 }

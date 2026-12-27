@@ -23,6 +23,7 @@ struct SessionConfig: Sendable, Equatable {
     let cloudProfileID: UUID?
     let displayCount: Int
     let displayStyle: DisplayStyle
+    var topicHint: String? = nil
 }
 
 struct SessionIdentity: Sendable, Hashable {

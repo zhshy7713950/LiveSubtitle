@@ -185,7 +185,8 @@ actor SessionCoordinator: SessionCoordinating {
             requestedMode: config.requestedMode,
             cloudProfileID: config.cloudProfileID,
             displayCount: preferences.displayCount,
-            displayStyle: preferences.displayStyle
+            displayStyle: preferences.displayStyle,
+            topicHint: config.topicHint
         )
         await dependencies.captions.setDisplay(preferences)
         await refreshCaptions()
@@ -251,7 +252,8 @@ actor SessionCoordinator: SessionCoordinating {
             requestedMode: newConfig.requestedMode,
             cloudProfileID: selectedID,
             displayCount: newConfig.displayCount,
-            displayStyle: newConfig.displayStyle
+            displayStyle: newConfig.displayStyle,
+            topicHint: newConfig.topicHint
         )
         let profile: CloudProfile?
         do {
@@ -337,7 +339,7 @@ actor SessionCoordinator: SessionCoordinating {
             guard isCurrent(sessionIdentity) else { return }
             let format = try await dependencies.speech.inputFormat(source: config.sourceLanguage)
             let processed = await dependencies.audioProcessing.process(source, target: format)
-            let speechEvents = try await dependencies.speech.start(input: processed, source: config.sourceLanguage)
+            let speechEvents = try await dependencies.speech.start(input: processed, source: config.sourceLanguage, topicHint: config.topicHint)
             guard isCurrent(sessionIdentity) else { return }
 
             let relay = AsyncStream<SpeechEvent>.makeStream(bufferingPolicy: .bufferingOldest(64))
@@ -441,7 +443,8 @@ actor SessionCoordinator: SessionCoordinating {
                 guard isValid(identity, scope: .speech) else { return }
                 await refreshCaptions()
             case .discontinuity:
-                continue
+                pendingSegments.removeAll()
+                await dependencies.scheduler.resetContext()
             }
         }
     }
@@ -637,7 +640,8 @@ actor SessionCoordinator: SessionCoordinating {
             requestedMode: mode,
             cloudProfileID: config.cloudProfileID,
             displayCount: config.displayCount,
-            displayStyle: config.displayStyle
+            displayStyle: config.displayStyle,
+            topicHint: config.topicHint
         )
     }
 

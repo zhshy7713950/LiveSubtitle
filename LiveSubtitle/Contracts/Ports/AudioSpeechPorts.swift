@@ -14,7 +14,7 @@ protocol AudioProcessing: Sendable {
 
 protocol SpeechRecognizing: Sendable {
     func inputFormat(source: LanguageIdentifier) async throws -> AudioFormat
-    func start(input: AsyncStream<AudioSourceEvent>, source: LanguageIdentifier) async throws -> AsyncStream<SpeechEvent>
+    func start(input: AsyncStream<AudioSourceEvent>, source: LanguageIdentifier, topicHint: String?) async throws -> AsyncStream<SpeechEvent>
     func finish() async
     func cancelAndFinish() async
 }
