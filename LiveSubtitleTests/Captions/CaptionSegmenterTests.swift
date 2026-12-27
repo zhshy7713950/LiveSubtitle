@@ -367,11 +367,63 @@ private func checkLongFinalIsSplitBelowSourceLimit() async throws {
     }
     try task06Require(lengths == [80, 80, 80, 10], "long final remainder must be split repeatedly, not emitted as 170 characters")
     try task06Require(lengths.allSatisfy { $0 <= RuntimePolicy.sourceCharacterLimit }, "a segment exceeded the source limit")
-    if case .final? = stabilities.last {
-        // Only the last short segment carries the final recognition stability.
-    } else {
-        throw Task06CheckFailure(message: "long final lost final stability on its last segment")
+    try task06Require(stabilities.allSatisfy { $0 == .final },
+                      "every chunk split from a final result must retain final stability")
+    await segmenter.reset()
+    continuation.finish()
+}
+
+private func checkLongFinalAfterClosedProvisionalIsSplitAndConfirmed() async throws {
+    let clock = Task06Clock()
+    let segmenter = CaptionSegmenter(clock: clock)
+    let (input, continuation) = AsyncStream<SpeechEvent>.makeStream(bufferingPolicy: .bufferingNewest(8))
+    let output = await segmenter.start(input: input)
+    var iterator = output.makeAsyncIterator()
+    let id = UUID()
+    let text = String(repeating: "x", count: 200)
+    let range = task06Range(0, 20_000)
+    let spans = task06CharacterSpans(text: text, range: range)
+
+    continuation.yield(.transcript(task06Event(utteranceID: id, text: text, range: range,
+                                               spans: spans, receivedAt: task06Instant(0))))
+    await task06Flush()
+    var provisionalIDs: [UUID] = []
+    for _ in 0..<2 {
+        guard case .upsert(let provisional)? = await iterator.next(),
+              provisional.stability == .provisional else {
+            throw Task06CheckFailure(message: "long provisional input did not close two short provisional segments")
+        }
+        provisionalIDs.append(provisional.segmentID)
     }
+
+    continuation.yield(.transcript(task06Event(utteranceID: id, revision: 1, text: text, range: range,
+                                               spans: spans, isFinal: true, receivedAt: task06Instant(100))))
+    var finals: [CaptionSegment] = []
+    while finals.count < 3 {
+        guard let event = await iterator.next() else {
+            throw Task06CheckFailure(message: "long final stopped before every chunk was confirmed")
+        }
+        switch event {
+        case .upsert(let segment):
+            if segment.stability == .final {
+                finals.append(segment)
+            }
+        case .remove:
+            continue
+        case .discontinuity:
+            throw Task06CheckFailure(message: "long final after a closed provisional requested discontinuity")
+        }
+    }
+    try task06Require(finals.map(\.sourceText.count) == [80, 80, 40],
+                      "closed provisional chunks must be replaced by bounded final chunks")
+    try task06Require(finals.map(\.sourceText).joined() == text,
+                      "splitting a coordinated long final lost or duplicated source text")
+    try task06Require(finals.allSatisfy { $0.stability == .final },
+                      "coordinated long final left earlier chunks provisional")
+    try task06Require(finals[0].segmentID == provisionalIDs[0] && finals[1].segmentID == provisionalIDs[1],
+                      "unchanged coordinated chunks must retain their existing segment identities")
+    try task06Require(finals[0].sourceRevision > 0 && finals[1].sourceRevision > 0,
+                      "coordinated chunks must advance past their provisional revisions")
     await segmenter.reset()
     continuation.finish()
 }
@@ -526,6 +578,7 @@ func runCaptionSegmenterChecks() async throws {
     try await checkTenMinutesVolatileRemainBounded()
     try await checkFinalCoordinatesClosedProvisional()
     try await checkLongFinalIsSplitBelowSourceLimit()
+    try await checkLongFinalAfterClosedProvisionalIsSplitAndConfirmed()
     try await checkStableGrowingPrefixRestartsAge()
     try await checkStablePrefixPreservesLeadingWhitespace()
     try await checkCoarseCharacterSplitRequestsDiscontinuity()
@@ -543,6 +596,9 @@ struct CaptionSegmenterTests {
     @Test func testTenMinutesVolatileRemainBounded() async throws { try await checkTenMinutesVolatileRemainBounded() }
     @Test func testFinalCoordinatesClosedProvisional() async throws { try await checkFinalCoordinatesClosedProvisional() }
     @Test func testLongFinalIsSplitBelowSourceLimit() async throws { try await checkLongFinalIsSplitBelowSourceLimit() }
+    @Test func testLongFinalAfterClosedProvisionalIsSplitAndConfirmed() async throws {
+        try await checkLongFinalAfterClosedProvisionalIsSplitAndConfirmed()
+    }
     @Test func testStableGrowingPrefixRestartsAge() async throws { try await checkStableGrowingPrefixRestartsAge() }
     @Test func testStablePrefixPreservesLeadingWhitespace() async throws { try await checkStablePrefixPreservesLeadingWhitespace() }
     @Test func testCoarseCharacterSplitRequestsDiscontinuity() async throws { try await checkCoarseCharacterSplitRequestsDiscontinuity() }

@@ -225,7 +225,7 @@ private struct Task06HostChecks {
         try await runTranscriptWindowChecks()
         try await runCaptionStoreChecks()
         try await runCaptionSegmenterChecks()
-        print("31 TASK-06 host checks passed; no SDK/device behavior tested.")
+        print("32 TASK-06 host checks passed; no SDK/device behavior tested.")
     }
 }
 #else

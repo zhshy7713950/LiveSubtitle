@@ -321,10 +321,10 @@ actor CaptionSegmenter: CaptionSegmenting {
             captionCompare($0.audioRange.start, event.audioRange.end) != .descending &&
             captionCompare(event.audioRange.start, $0.audioRange.end) != .descending
         }.sorted { captionCompare($0.audioRange.start, $1.audioRange.start) == .ascending }
-        guard let canonical = matches.first else { return false }
+        guard !matches.isEmpty else { return false }
         let matchedIDs = Set(matches.map(\.segmentID))
         closedSegments.removeAll { matchedIDs.contains($0.segmentID) }
-        var supersededIDs = matches.dropFirst().map(\.segmentID)
+        var supersededIDs: [UUID] = []
         if let active, active.event.utteranceID == event.utteranceID,
            captionCompare(active.event.audioRange.start, event.audioRange.end) == .ascending,
            captionCompare(active.event.audioRange.end, event.audioRange.end) != .descending,
@@ -332,24 +332,95 @@ actor CaptionSegmenter: CaptionSegmenting {
             if active.hasEmitted { supersededIDs.append(active.segmentID) }
             self.active = nil
         }
-        let final = CaptionSegment(segmentID: canonical.segmentID, utteranceID: event.utteranceID,
-                                   audioRange: event.audioRange,
-                                   sourceRevision: (matches.map(\.sourceRevision).max() ?? canonical.sourceRevision) + 1,
-                                   sourceText: event.text, stability: .final, translationState: .pending)
-        normalizer.consume(utteranceID: event.utteranceID, through: event.audioRange.end)
-        if normalizer.requiresDiscontinuity {
-            active = nil
-            closedSegments.removeAll()
-            normalizer.reset()
-            await channel?.push(.discontinuity(event.audioRange.start))
+        guard let chunks = finalChunks(for: event) else {
+            await discardAndDiscontinue(event: event, matched: matches, supersededIDs: supersededIDs,
+                                        generation: generation)
             return true
         }
-        for id in supersededIDs {
+
+        var reusedIDs: Set<UUID> = []
+        var segments: [CaptionSegment] = []
+        for chunk in chunks {
+            let matched = matches.first {
+                $0.audioRange == chunk.audioRange && !reusedIDs.contains($0.segmentID)
+            }
+            if let matched { reusedIDs.insert(matched.segmentID) }
+            segments.append(CaptionSegment(
+                segmentID: matched?.segmentID ?? UUID(),
+                utteranceID: event.utteranceID,
+                audioRange: chunk.audioRange,
+                sourceRevision: matched.map { $0.sourceRevision + 1 } ?? 0,
+                sourceText: chunk.text,
+                stability: .final,
+                translationState: .pending
+            ))
+        }
+
+        normalizer.consume(utteranceID: event.utteranceID, through: event.audioRange.end)
+        if normalizer.requiresDiscontinuity {
+            await discardAndDiscontinue(event: event, matched: matches, supersededIDs: supersededIDs,
+                                        generation: generation)
+            return true
+        }
+
+        var removedIDs: [UUID] = []
+        for matched in matches where !reusedIDs.contains(matched.segmentID) {
+            removedIDs.append(matched.segmentID)
+        }
+        removedIDs.append(contentsOf: supersededIDs)
+        var seen: Set<UUID> = []
+        for id in removedIDs where seen.insert(id).inserted {
             await channel?.push(.remove(segmentID: id))
             guard self.generation == generation else { return true }
         }
-        await channel?.push(.upsert(final))
+        for segment in segments {
+            await channel?.push(.upsert(segment))
+            guard self.generation == generation else { return true }
+        }
         return true
+    }
+
+    private func discardAndDiscontinue(
+        event: TranscriptEvent,
+        matched: [CaptionSegment],
+        supersededIDs: [UUID],
+        generation: UInt64
+    ) async {
+        var removedIDs = matched.map(\.segmentID)
+        removedIDs.append(contentsOf: supersededIDs)
+        active = nil
+        closedSegments.removeAll()
+        normalizer.reset()
+        var seen: Set<UUID> = []
+        for id in removedIDs where seen.insert(id).inserted {
+            await channel?.push(.remove(segmentID: id))
+            guard self.generation == generation else { return }
+        }
+        await channel?.push(.discontinuity(event.audioRange.start))
+    }
+
+    private func finalChunks(for event: TranscriptEvent) -> [TranscriptEvent]? {
+        var remaining = event
+        var chunks: [TranscriptEvent] = []
+        while !remaining.text.isEmpty {
+            let count = remaining.text.count
+            let offset: Int
+            if count >= RuntimePolicy.preferredSegmentCharacterCount {
+                offset = RuntimePolicy.preferredSegmentCharacterCount
+            } else if let boundary = punctuationBoundary(in: remaining.text) {
+                offset = boundary
+            } else {
+                offset = count
+            }
+            if offset >= count {
+                chunks.append(remaining)
+                break
+            }
+            guard let (prefix, remainder) = split(remaining, at: offset) else { return nil }
+            chunks.append(prefix)
+            remaining = remainder
+        }
+        return chunks.isEmpty ? nil : chunks
     }
 
     private func recordClosed(_ active: ActiveSegment, textEvent: TranscriptEvent) {
@@ -391,8 +462,9 @@ actor CaptionSegmenter: CaptionSegmenting {
             await channel?.push(.discontinuity(active.event.audioRange.start))
             return
         }
-        var event = prepareEmission(active, textEvent: prefix, stability: .provisional, generation: generation)
-        if let emitted = self.active { recordClosed(emitted, textEvent: prefix) }
+        let stability: CaptionStability = active.event.isFinal ? .final : .provisional
+        var event = prepareEmission(active, textEvent: prefix, stability: stability, generation: generation)
+        if stability == .provisional, let emitted = self.active { recordClosed(emitted, textEvent: prefix) }
         normalizer.consume(utteranceID: active.event.utteranceID, through: prefix.audioRange.end)
         self.active = ActiveSegment(segmentID: UUID(), event: remainder,
                                     startedAt: remainder.receivedAt, lastUpdatedAt: remainder.receivedAt,
