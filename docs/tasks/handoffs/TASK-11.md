@@ -324,3 +324,59 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
 - 尚未记录 AVKit 实际显示帧率、屏幕呈现延迟和系统丢帧；`--frame-metrics` 只提供应用侧构建、入队和入队间隔。
 - 极端超长焦点在最小字号下仍超过物理可用高度时没有分页或滚动兜底；当前不截断为省略号，该边界不在本轮小屏回归范围内。
 - G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证。
+
+---
+
+# TASK-11 长句确认丢失修复交接
+
+- 基线 commit：`d0b9cdc`。
+- 任务分支 / commit：`codex/pip-focus-ab`；实现提交 `bdd4210`，本交接随后续文档提交。
+- 前置报告：本文件上方“TASK-11 动画 30 fps、帧耗时埋点与焦点换行交接”；G0 仍未完成。
+- 状态：待审查；已覆盖安装并启动到已连接 iPhone，真实长句语音场景待用户确认。
+
+## 改动
+
+- 用户报告长句仍会永久消失。根因位于 TASK-06 所有的 Captions 链路，本轮为直接修复该真机缺陷跨任务修改 `CaptionSegmenter` 与 Captions 测试；未修改公共 Contracts、Translation、App 装配或 Presentation 行为。
+- `CaptionSegmenter.coordinateFinal` 原先在发现已关闭 provisional 与 incoming final 重叠后，直接把整个 `event.text` 合成一个 final 并提前返回，绕过 80 字拆分；超过 `RuntimePolicy.sourceCharacterLimit = 120` 后被 `TranslationScheduler.submit` 静默拒绝，因而既不进入焦点也不进入历史。
+- 同一长 final 的正常拆段路径原先也把前缀标为 provisional，只有末尾短段为 final；这会让长句前部长期停留在草稿区，无法逐段经过焦点并进入历史。
+- `LiveSubtitle/Captions/CaptionSegmenter.swift`：新增 final 专用有界拆分，按约 80 字和已有标点边界切成短段；音频范围与已关闭 provisional 完全一致的块复用原 segmentID，并把 sourceRevision 递增到旧版本之后；无法复用的旧 provisional 显式 remove。拆分后的每一块都保持 `.final`，正文按顺序拼接不丢失、不重复。
+- `closePrefix` 现在从当前识别结果继承 final 语义：final 结果拆出的所有块均为 final，且不再登记为待协调 provisional；非 final 长文本拆出的前缀仍登记 provisional，后续 final 可继续协调。
+- 缺少可靠字符／音频分界、无法安全拆分时仍按既有协议移除失配 provisional 并发出 discontinuity，不猜测音频范围。
+- `LiveSubtitleTests/Captions/CaptionSegmenterTests.swift`：既有 250 字 final 用例改为断言所有拆块均为 final；新增“先关闭两个 80 字 provisional，再收到 200 字 final”回归，断言输出为 `[80, 80, 40]`、全文无丢失、全部 final、前两块复用原 ID 且修订号递增。
+- Captions 主机检查由 31 项增至 32 项。
+
+## 类型与装配
+
+- 无公共类型、协议、initializer 或 App 装配变化；仍消费既有 `TranscriptEvent`／`CaptionSegment`。
+- 本轮跨任务范围仅限 `LiveSubtitle/Captions/CaptionSegmenter.swift` 与 `LiveSubtitleTests/Captions/` 中直接相关的测试及检查计数。
+
+## 流、上限与取消
+
+- 分段输出仍使用原有有界事件通道；没有新增异步流、网络、持久化或日志。
+- 每个输出段仍不超过 80 字拆段阈值，因而低于 120 字翻译输入上限；单次 final 的拆块数量仍由原有事件通道和最近十段存储上限约束。
+- 拆分或协调失败、旧 generation 失效和 reset 时继续沿用既有 remove／discontinuity／清理路径。
+
+## 验证
+
+| 命令或设备步骤 | 环境 / 用例数 | 结果 | 未通过原因 |
+| --- | --- | --- | --- |
+| 修改前 `TASK06_HOST_CHECK` | 基线 31 项 | 通过；新增 final 稳定性断言先失败，复现旧拆段只确认末段 | 保留 RED 证据 |
+| `TASK06_HOST_CHECK` | Swift 6 严格并发、warnings-as-errors；32 项 | 全部通过；连续 50 轮通过 | 不执行 iOS SDK／设备行为 |
+| 同一 host checks，`-sanitize=address` / `-sanitize=thread` | 各 32 项 | 均通过 | 不包含真实媒体对象 |
+| `TASK10_HOST_CHECK` / `TASK11_HOST_CHECK` | 18 项 / Presentation 全套 | 均通过 | 主机逻辑回归，不替代设备行为 |
+| `./scripts/test.sh '<simulator-UDID>' -parallel-testing-enabled NO -only-testing:LiveSubtitleTests/CaptionSegmenterTests CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-` | iOS 27.3 模拟器 / iPhone 17；14 项 | 14 项通过 | 模拟器行为证据 |
+| `./scripts/test.sh '<simulator-UDID>' -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-` | 同一模拟器；31 suites / 267 tests | 267 项全部通过 | 模拟器行为证据，不代替真机语音链路 |
+| `./scripts/verify.sh` | 文档、plist、工程、device-debug、device-release、simulator-tests | 退出码 0，全部通过 | 构建证据，不代替行为测试或 G0 |
+| 自动开发签名真机 Debug 构建 | 已连接 iPhone 17 Pro | 构建成功 | 构建与签名证据 |
+| `xcrun devicectl device install app` / `process launch` | 同一已连接设备；本轮构建包 | 覆盖安装并启动成功 | 仅安装启动证据，不是 G0 或真实长句验收 |
+
+## 契约请求
+
+- 无公共 Contracts 变化。
+- 请集成人同步正式方案 §9.2／§10.1：由同一 final 拆出的所有短段都保持 final 语义并逐段进入确认流程；协调已关闭 provisional 时必须先按短段上限拆分，再复用可对应的段身份，不能合成超过单段输入上限的 final。
+
+## 未验证与已知问题
+
+- 已把修复包覆盖安装到真机，但尚未在真实 Chrome 语音下人工确认所有长句都完整显示；需要用户复测。
+- 本轮只修复长句在 Captions 与翻译输入上限之间的丢失，不改变 AI 请求预算、翻译超时或 Presentation 动画节奏。
+- G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证。
