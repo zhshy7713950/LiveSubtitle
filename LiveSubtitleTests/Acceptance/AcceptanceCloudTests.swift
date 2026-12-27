@@ -81,7 +81,7 @@ struct AcceptanceCloudTests {
             let probe = try #require(afterProbe.last)
             let object = try #require(JSONSerialization.jsonObject(with: probe) as? [String: Any])
             let messages = try #require(object["messages"] as? [[String: String]])
-            #expect(messages.filter { $0["role"] == "user" }.map { $0["content"] } == ["Hello, how are you?"])
+            #expect(messages.filter { $0["role"] == "user" }.map { $0["content"] } == ["<current>Hello, how are you?</current>"])
             #expect(!String(decoding: probe, as: UTF8.self).contains("Private previous fixture."))
             await rig.emit("Future cloud fixture.", at: 2_000)
             try await rig.waitForTranslation("Future cloud fixture.")

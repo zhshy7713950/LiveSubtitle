@@ -33,6 +33,8 @@ actor TranslationScheduler: TranslationScheduling {
     private struct JobState {
         let job: TranslationJob
         let startAfter: MonotonicInstant
+        let contextGeneration: UInt64
+        let contextIDs: [UUID]
         var firstTextReceived = false
     }
 
@@ -56,6 +58,31 @@ actor TranslationScheduler: TranslationScheduling {
     private var lifecycle: UInt64 = 0
     private var accepting = false
     private var identity: SessionIdentity?
+    private struct Recent {
+        let jobID: UUID
+        let segmentID: UUID
+        let start: Double
+        let source: String
+        var translation: String?
+    }
+
+    private var contextGeneration: UInt64 = 0
+    private var recent: [Recent] = []
+    private var lastEnd: Double?
+
+    func resetContext() {
+        contextGeneration &+= 1
+        recent.removeAll()
+        lastEnd = nil
+    }
+
+    private func trimContext() {
+        while recent.count > RuntimePolicy.aiContextSegmentLimit ||
+                recent.reduce(0, { $0 + $1.source.count + ($1.translation?.count ?? 0) }) > RuntimePolicy.aiContextCharacterLimit {
+            recent.removeFirst()
+        }
+    }
+
     private var config: SessionConfig?
     private var mode: EffectiveMode?
     private var profile: CloudProfile?
@@ -134,6 +161,15 @@ actor TranslationScheduler: TranslationScheduling {
             submissions.removeValue(forKey: oldest)
             aiUsage.removeValue(forKey: oldest)
         }
+        let range = segment.audioRange
+        let start = Double(range.start.value) / Double(range.start.timescale)
+        let end = Double(range.end.value) / Double(range.end.timescale)
+        if let lastEnd, start.isFinite, start > lastEnd,
+           Duration.seconds(start - lastEnd) > RuntimePolicy.aiContextSilenceReset {
+            resetContext()
+        }
+        if end.isFinite { lastEnd = max(lastEnd ?? end, end) }
+        recent.removeAll { $0.segmentID == segment.segmentID || submissions[$0.segmentID] == nil }
         let submission = Submission(segment: segment, createdAt: clock.now())
         submissions[segment.segmentID] = submission
         cancelWork(for: segment.segmentID, emitDropped: true)
@@ -144,6 +180,7 @@ actor TranslationScheduler: TranslationScheduling {
     }
 
     func retainOnly(segmentIDs: Set<UUID>) async {
+        recent.removeAll { !segmentIDs.contains($0.segmentID) }
         retentionVersion &+= 1
         retainedSegmentIDs = segmentIDs
         submissions = submissions.filter { segmentIDs.contains($0.key) }
@@ -260,6 +297,7 @@ actor TranslationScheduler: TranslationScheduling {
     private func clearGeneration() async {
         clearQueue()
         jobs.removeAll()
+        resetContext()
         submissions.removeAll()
         aiUsage.removeAll()
         retainedSegmentIDs = nil
@@ -304,14 +342,22 @@ actor TranslationScheduler: TranslationScheduling {
         } else {
             startAfter = now
         }
+        let timestamp = submission.segment.audioRange.start
+        let start = Double(timestamp.value) / Double(timestamp.timescale)
+        let entries = useAI ? recent.filter { $0.start <= start } : []
+        let context = entries.map {
+            TranslationContextEntry(sourceText: $0.source, translatedText: $0.translation)
+        }
         let job = TranslationJob(
             jobID: UUID(), identity: identity, segmentID: submission.segment.segmentID,
             sourceRevision: submission.segment.sourceRevision, sourceText: submission.segment.sourceText,
             sourceLanguage: config.sourceLanguage, targetLanguage: config.targetLanguage,
             stability: submission.segment.stability, cloudProfile: useAI ? profile : nil,
-            createdAt: submission.createdAt, deadline: deadline(for: submission.createdAt)
+            createdAt: submission.createdAt, deadline: deadline(for: submission.createdAt),
+            context: context, topicHint: useAI ? config.topicHint : nil
         )
-        jobs[job.jobID] = JobState(job: job, startAfter: startAfter)
+        jobs[job.jobID] = JobState(job: job, startAfter: startAfter, contextGeneration: contextGeneration,
+                                     contextIDs: entries.map(\.segmentID))
         for removed in queue.enqueue(job) {
             guard jobs[removed.jobID] != nil else { continue }
             if clock.now().uptimeNanoseconds >= removed.deadline.uptimeNanoseconds {
@@ -342,8 +388,13 @@ actor TranslationScheduler: TranslationScheduling {
         }
     }
 
-    private func start(_ job: TranslationJob, now: MonotonicInstant) {
-        guard jobs[job.jobID] != nil else { return }
+    private func start(_ queued: TranslationJob, now: MonotonicInstant) {
+        guard let state = jobs[queued.jobID] else { return }
+        // A frozen snapshot can only shrink while waiting for a network slot.
+        var job = queued
+        job.context = state.contextGeneration == contextGeneration
+            ? zip(state.contextIDs, queued.context).compactMap { submissions[$0.0] == nil ? nil : $0.1 }
+            : []
         guard now.uptimeNanoseconds < job.deadline.uptimeNanoseconds else {
             handleFailure(job, reason: .deadlineExceeded)
             return
@@ -352,6 +403,14 @@ actor TranslationScheduler: TranslationScheduling {
             guard !aiLocked, allowsAI(segmentID: job.segmentID, stability: job.stability) else {
                 retire(job.jobID)
                 return
+            }
+            if state.contextGeneration == contextGeneration,
+               let segment = submissions[job.segmentID]?.segment, case .final = job.stability {
+                let time = segment.audioRange.start
+                recent.append(Recent(jobID: job.jobID, segmentID: job.segmentID,
+                                     start: Double(time.value) / Double(time.timescale), source: job.sourceText))
+                recent.sort { $0.start < $1.start }
+                trimContext()
             }
             var usage = aiUsage[job.segmentID] ?? AIUsage()
             switch job.stability {
@@ -363,7 +422,7 @@ actor TranslationScheduler: TranslationScheduling {
         }
 
         let translator = job.cloudProfile == nil ? localTranslator : aiTranslator
-        let task = Task { [weak self] in
+        let task = Task { [weak self, job] in
             let stream = await translator.translate(job)
             for await update in stream {
                 await self?.receive(update, for: job)
@@ -402,6 +461,10 @@ actor TranslationScheduler: TranslationScheduling {
             state.firstTextReceived = true
             jobs[job.jobID] = state
             firstTextTasks.removeValue(forKey: job.jobID)?.cancel()
+        }
+        if update.isFinal, update.provider == .ai, let index = recent.firstIndex(where: { $0.jobID == job.jobID }) {
+            recent[index].translation = update.text
+            trimContext()
         }
         emit(.translation(job: job, update: update))
         if update.isFinal {

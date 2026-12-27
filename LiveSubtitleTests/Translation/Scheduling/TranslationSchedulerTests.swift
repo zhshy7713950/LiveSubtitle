@@ -58,12 +58,13 @@ func task10Profile(id: UUID = UUID(), revision: UInt64 = 3) -> CloudProfile {
 func task10Segment(
     id: UUID = UUID(),
     revision: UInt64 = 0,
-    stability: CaptionStability = .provisional,
+    stability: CaptionStability = .final,
+    start: Int64 = 0,
     text: String = "synthetic source"
 ) -> CaptionSegment {
     CaptionSegment(segmentID: id, utteranceID: UUID(),
-                   audioRange: AudioRange(start: AudioTimestamp(value: 0, timescale: 1_000),
-                                          end: AudioTimestamp(value: 1_000, timescale: 1_000)),
+                   audioRange: AudioRange(start: AudioTimestamp(value: start, timescale: 1_000),
+                                          end: AudioTimestamp(value: start + 1_000, timescale: 1_000)),
                    sourceRevision: revision, sourceText: text, stability: stability, translationState: .pending)
 }
 

@@ -31,7 +31,7 @@ actor SessionCoordinator: SessionCoordinating {
     private var startOutcome: StartOutcome?
     private var speechRelayContinuation: AsyncStream<SpeechEvent>.Continuation?
     private var schedulerMutation: UUID?
-    private var pendingSegments: [CaptionSegment] = []
+    private var pendingSegments: [CaptionSegment?] = []
     private var retainedRevisions: [UUID: UInt64] = [:]
     private var retainedOrder: [UUID] = []
 
@@ -436,15 +436,18 @@ actor SessionCoordinator: SessionCoordinating {
             case .remove(let segmentID):
                 retainedRevisions.removeValue(forKey: segmentID)
                 retainedOrder.removeAll { $0 == segmentID }
-                pendingSegments.removeAll { $0.segmentID == segmentID }
+                pendingSegments.removeAll { $0?.segmentID == segmentID }
                 await dependencies.captions.remove(segmentID: segmentID)
                 guard isValid(identity, scope: .speech) else { return }
                 await dependencies.scheduler.retainOnly(segmentIDs: Set(retainedOrder))
                 guard isValid(identity, scope: .speech) else { return }
                 await refreshCaptions()
             case .discontinuity:
-                pendingSegments.removeAll()
-                await dependencies.scheduler.resetContext()
+                if schedulerMutation != nil {
+                    pendingSegments.append(nil) // Replay the boundary in order with buffered submissions.
+                } else {
+                    await dependencies.scheduler.resetContext()
+                }
             }
         }
     }
@@ -595,9 +598,15 @@ actor SessionCoordinator: SessionCoordinating {
             schedulerMutation = nil
             let pending = pendingSegments
             pendingSegments.removeAll()
-            for segment in pending where retainedRevisions[segment.segmentID] == segment.sourceRevision {
+            for segment in pending {
                 guard isOperationCurrent(newIdentity, operation: operation) else { return }
-                await dependencies.scheduler.submit(segment)
+                guard let segment else {
+                    await dependencies.scheduler.resetContext()
+                    continue
+                }
+                if retainedRevisions[segment.segmentID] == segment.sourceRevision {
+                    await dependencies.scheduler.submit(segment)
+                }
             }
         } catch is CancellationError {
             guard isOperationCurrent(newIdentity, operation: operation) else { return }
