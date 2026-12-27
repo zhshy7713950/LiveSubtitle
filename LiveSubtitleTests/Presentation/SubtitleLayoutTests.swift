@@ -143,6 +143,452 @@ private func checkLayoutHandlesEmptyNewlinesAndZeroSize() throws {
     try task11Require(waiting.lines.map(\.text) == ["等待声音"], "empty captions lost their status phrase")
 }
 
+private func task11PresentationSegment(
+    id: UUID,
+    source: String,
+    translation: String?,
+    stability: CaptionStability,
+    isFinal: Bool = true,
+    provider: TranslationProvider = .local,
+    start: Int64
+) -> CaptionSegment {
+    let state: CaptionTranslationState
+    if let translation {
+        state = .translated(text: translation, isFinal: isFinal, provider: provider)
+    } else {
+        state = .pending
+    }
+    return CaptionSegment(
+        segmentID: id,
+        utteranceID: UUID(),
+        audioRange: AudioRange(
+            start: AudioTimestamp(value: start, timescale: 1_000),
+            end: AudioTimestamp(value: start + 1_000, timescale: 1_000)
+        ),
+        sourceRevision: 0,
+        sourceText: source,
+        stability: stability,
+        translationState: state
+    )
+}
+
+private func task11PrimaryLines(_ layout: SubtitleLayout, segmentID: UUID) -> [SubtitleLayout.Line] {
+    layout.lines.filter { $0.role == .translation && $0.segmentID == segmentID }
+}
+
+private func checkPrimaryTranslationStaysFixedAcrossDraftsAndStatus() throws {
+    let size = CGSize(width: 320, height: 180)
+    let identity = task11Identity()
+    let settledID = UUID()
+    let draftID = UUID()
+    let settled = task11PresentationSegment(
+        id: settledID,
+        source: "The first sentence is settled.",
+        translation: "第一句已经定稿。",
+        stability: .final,
+        start: 0
+    )
+    let shortDraft = task11PresentationSegment(
+        id: draftID,
+        source: "The next sentence is still changing.",
+        translation: "下一句仍在变化",
+        stability: .provisional,
+        isFinal: true,
+        start: 1_000
+    )
+    let longDraft = task11PresentationSegment(
+        id: draftID,
+        source: "The next sentence is still changing and getting much longer.",
+        translation: String(repeating: "下一句草稿继续增长并换行", count: 5),
+        stability: .provisional,
+        isFinal: true,
+        start: 1_000
+    )
+    let snapshots = [
+        SubtitleSnapshot(
+            identity: identity,
+            segments: [settled, shortDraft],
+            displayCount: 3,
+            displayStyle: .bilingual,
+            effectiveMode: .ai,
+            status: .listening
+        ),
+        SubtitleSnapshot(
+            identity: identity,
+            segments: [settled, longDraft],
+            displayCount: 3,
+            displayStyle: .bilingual,
+            effectiveMode: .ai,
+            status: .processingSlowly
+        ),
+        SubtitleSnapshot(
+            identity: identity,
+            segments: [settled],
+            displayCount: 3,
+            displayStyle: .bilingual,
+            effectiveMode: .ai,
+            status: .localFallback
+        )
+    ]
+    let layouts = snapshots.map { SubtitleLayout(snapshot: $0, size: size) }
+    let baselines = layouts.map { layout in
+        task11PrimaryLines(layout, segmentID: settledID).map(\.baseline)
+    }
+    let firstBaselines = try task11Value(baselines.first)
+    try task11Require(!firstBaselines.isEmpty, "the settled translation lost its fixed white slot")
+    for (index, current) in baselines.enumerated() {
+        try task11Require(current == firstBaselines, "draft/status change \(index) moved or cleared the primary translation")
+    }
+    for layout in layouts {
+        try task11Require(
+            layout.lines.allSatisfy { !$0.text.contains("更新中") },
+            "draft text still exposes the old updating label"
+        )
+        let primary = try task11Value(task11PrimaryLines(layout, segmentID: settledID).first)
+        if let draft = layout.lines.first(where: { $0.segmentID == draftID }) {
+            try task11Require(draft.fontSize < primary.fontSize, "draft text is not visually smaller than the settled translation")
+            try task11Require(draft.baseline.y < primary.baseline.y, "draft text is not below the settled translation")
+        }
+    }
+    try task11Require(
+        layouts[2].lines.allSatisfy { $0.segmentID != draftID },
+        "the removed draft remained in the layout"
+    )
+}
+
+private func checkUnsettledFirstSentenceNeverOccupiesTheWhiteSlot() throws {
+    let draftID = UUID()
+    let snapshot = SubtitleSnapshot(
+        identity: task11Identity(),
+        segments: [task11PresentationSegment(
+            id: draftID,
+            source: "Only a draft exists.",
+            translation: "目前只有草稿",
+            stability: .provisional,
+            isFinal: true,
+            start: 0
+        )],
+        displayCount: 3,
+        displayStyle: .bilingual,
+        effectiveMode: .ai,
+        status: .listening
+    )
+    let layout = SubtitleLayout(snapshot: snapshot, size: CGSize(width: 320, height: 180))
+    try task11Require(
+        layout.lines.filter { $0.role == .translation }.isEmpty,
+        "an unsettled first sentence occupied the fixed primary slot"
+    )
+    try task11Require(
+        layout.lines.contains { $0.segmentID == draftID },
+        "the unsettled first sentence disappeared instead of using the draft area"
+    )
+}
+
+private func checkNewFinalReplacesPrimaryInPlaceAndLateOldFinalCannotStealIt() throws {
+    let size = CGSize(width: 320, height: 180)
+    let identity = task11Identity()
+    let oldID = UUID()
+    let newID = UUID()
+    let oldPending = task11PresentationSegment(
+        id: oldID,
+        source: "Old pending sentence.",
+        translation: nil,
+        stability: .final,
+        start: 0
+    )
+    let oldFinal = task11PresentationSegment(
+        id: oldID,
+        source: "Old pending sentence.",
+        translation: "旧句迟到定稿",
+        stability: .final,
+        start: 0
+    )
+    let newFinal = task11PresentationSegment(
+        id: newID,
+        source: "New settled sentence.",
+        translation: "新句已经定稿",
+        stability: .final,
+        start: 1_000
+    )
+    let beforeLateOld = SubtitleLayout(
+        snapshot: SubtitleSnapshot(
+            identity: identity,
+            segments: [oldPending, newFinal],
+            displayCount: 3,
+            displayStyle: .bilingual,
+            effectiveMode: .ai,
+            status: .listening
+        ),
+        size: size
+    )
+    let afterLateOld = SubtitleLayout(
+        snapshot: SubtitleSnapshot(
+            identity: identity,
+            segments: [oldFinal, newFinal],
+            displayCount: 3,
+            displayStyle: .bilingual,
+            effectiveMode: .ai,
+            status: .listening
+        ),
+        size: size
+    )
+    let beforePrimary = task11PrimaryLines(beforeLateOld, segmentID: newID)
+    let afterPrimary = task11PrimaryLines(afterLateOld, segmentID: newID)
+    try task11Require(!beforePrimary.isEmpty, "the newest settled sentence did not take the primary slot")
+    try task11Require(
+        afterPrimary.map(\.baseline) == beforePrimary.map(\.baseline),
+        "a late final for an older sentence moved the primary translation"
+    )
+    try task11Require(
+        task11PrimaryLines(afterLateOld, segmentID: oldID).isEmpty,
+        "a late final for an older sentence stole the primary slot"
+    )
+}
+
+private func checkAIStreamingDraftNeverReplacesSettledPrimary() throws {
+    let size = CGSize(width: 400, height: 240)
+    let identity = task11Identity()
+    let settledID = UUID()
+    let streamingID = UUID()
+    let settled = task11PresentationSegment(
+        id: settledID,
+        source: "The previous sentence is settled.",
+        translation: "上一句已经定稿",
+        stability: .final,
+        start: 0
+    )
+    func streaming(_ text: String, isFinal: Bool) -> CaptionSegment {
+        task11PresentationSegment(
+            id: streamingID,
+            source: "The current sentence is streaming.",
+            translation: text,
+            stability: .final,
+            isFinal: isFinal,
+            provider: .ai,
+            start: 1_000
+        )
+    }
+    func layout(_ current: CaptionSegment) -> SubtitleLayout {
+        SubtitleLayout(
+            snapshot: SubtitleSnapshot(
+                identity: identity,
+                segments: [settled, current],
+                displayCount: 3,
+                displayStyle: .bilingual,
+                effectiveMode: .ai,
+                status: .listening
+            ),
+            size: size
+        )
+    }
+    let firstPartial = layout(streaming("正在生成", isFinal: false))
+    let revisedPartial = layout(streaming("正在生成完整译文", isFinal: false))
+    let final = layout(streaming("新句完整译文", isFinal: true))
+
+    let settledBaselines = task11PrimaryLines(firstPartial, segmentID: settledID).map(\.baseline)
+    try task11Require(!settledBaselines.isEmpty, "the settled primary disappeared while AI streamed")
+    try task11Require(
+        task11PrimaryLines(revisedPartial, segmentID: settledID).map(\.baseline) == settledBaselines,
+        "AI streaming moved the settled primary"
+    )
+    try task11Require(
+        task11PrimaryLines(firstPartial, segmentID: streamingID).isEmpty &&
+            task11PrimaryLines(revisedPartial, segmentID: streamingID).isEmpty,
+        "a partial AI translation replaced the settled primary"
+    )
+    let partialDraft = firstPartial.lines.filter { $0.role == .draft && $0.segmentID == streamingID }
+    try task11Require(!partialDraft.isEmpty, "AI streaming text was not shown in the draft area")
+    try task11Require(partialDraft.allSatisfy { !$0.text.contains("更新中") }, "AI draft used the removed updating label")
+
+    let finalBaselines = task11PrimaryLines(final, segmentID: streamingID).map(\.baseline)
+    try task11Require(finalBaselines == settledBaselines, "the new final sentence did not replace the primary in place")
+    try task11Require(
+        final.lines.filter { $0.role == .draft && $0.segmentID == streamingID }.isEmpty,
+        "the finalized sentence remained duplicated in the draft area"
+    )
+}
+
+private func checkFinalRevisionKeepsPreviousPrimaryAndLocalBadge() throws {
+    let size = CGSize(width: 400, height: 240)
+    let identity = task11Identity()
+    let segmentID = UUID()
+    let range = AudioRange(
+        start: AudioTimestamp(value: 0, timescale: 1_000),
+        end: AudioTimestamp(value: 1_000, timescale: 1_000)
+    )
+    func snapshot(_ state: CaptionTranslationState, revision: UInt64) -> SubtitleSnapshot {
+        let segment = CaptionSegment(
+            segmentID: segmentID,
+            utteranceID: UUID(),
+            audioRange: range,
+            sourceRevision: revision,
+            sourceText: "A revised final sentence.",
+            stability: .final,
+            translationState: state
+        )
+        return SubtitleSnapshot(
+            identity: identity,
+            segments: [segment],
+            displayCount: 3,
+            displayStyle: .bilingual,
+            effectiveMode: .ai,
+            status: .listening
+        )
+    }
+    let updating = SubtitleLayout(
+        snapshot: snapshot(.updating(previousText: "旧译文", previousProvider: .ai), revision: 1),
+        size: size
+    )
+    let revised = SubtitleLayout(
+        snapshot: snapshot(.translated(text: "修订译文", isFinal: true, provider: .local), revision: 2),
+        size: size
+    )
+    let oldBaselines = task11PrimaryLines(updating, segmentID: segmentID).map(\.baseline)
+    let newBaselines = task11PrimaryLines(revised, segmentID: segmentID).map(\.baseline)
+    try task11Require(!oldBaselines.isEmpty, "the previous translation disappeared while the final was updating")
+    try task11Require(newBaselines == oldBaselines, "a final revision moved the primary translation")
+    try task11Require(
+        updating.lines.filter { $0.role == .translation }.map(\.text).joined() == "旧译文",
+        "updating a final sentence replaced the old primary too early"
+    )
+    try task11Require(
+        revised.lines.filter { $0.role == .translation }.map(\.text).joined() == "本地 · 修订译文",
+        "a final local revision lost its local source marker"
+    )
+}
+
+private func checkBilingualSourceStaysAbovePrimaryAndTranslationOnlyOmitsIt() throws {
+    let size = CGSize(width: 400, height: 240)
+    let segment = task11PresentationSegment(
+        id: UUID(),
+        source: "The source sentence belongs above the main translation.",
+        translation: "原文固定在上方，主译文固定在中部。",
+        stability: .final,
+        start: 0
+    )
+    func layout(_ style: DisplayStyle) -> SubtitleLayout {
+        SubtitleLayout(
+            snapshot: SubtitleSnapshot(
+                identity: task11Identity(),
+                segments: [segment],
+                displayCount: 3,
+                displayStyle: style,
+                effectiveMode: .local,
+                status: .listening
+            ),
+            size: size
+        )
+    }
+    let bilingual = layout(.bilingual)
+    let translationOnly = layout(.translationOnly)
+    let main = try task11Value(task11PrimaryLines(bilingual, segmentID: segment.segmentID).first)
+    let source = try task11Value(bilingual.lines.first { $0.role == .source })
+    try task11Require(source.baseline.y > main.baseline.y, "bilingual source was not placed above the primary translation")
+    try task11Require(
+        task11PrimaryLines(translationOnly, segmentID: segment.segmentID).map(\.baseline) == [main.baseline],
+        "switching to translation-only moved the primary translation"
+    )
+    try task11Require(
+        translationOnly.lines.allSatisfy { $0.role != .source && $0.role != .historySource },
+        "translation-only mode leaked source text"
+    )
+}
+
+private func checkDisplayCountPreservesPrimaryAndDraftWithoutScrolling() throws {
+    let size = CGSize(width: 400, height: 240)
+    let identity = task11Identity()
+    var segments: [CaptionSegment] = []
+    for index in 0..<5 {
+        segments.append(task11PresentationSegment(
+            id: UUID(),
+            source: "Sentence \(index).",
+            translation: "第 \(index) 句定稿",
+            stability: .final,
+            start: Int64(index) * 1_000
+        ))
+    }
+    let draft = task11PresentationSegment(
+        id: UUID(),
+        source: "Draft sentence.",
+        translation: "下一句草稿",
+        stability: .provisional,
+        start: 5_000
+    )
+    func layout(_ count: Int, withDraft: Bool) -> SubtitleLayout {
+        SubtitleLayout(
+            snapshot: SubtitleSnapshot(
+                identity: identity,
+                segments: withDraft ? segments + [draft] : segments,
+                displayCount: count,
+                displayStyle: .translationOnly,
+                effectiveMode: .ai,
+                status: .listening
+            ),
+            size: size
+        )
+    }
+    let three = layout(3, withDraft: false)
+    let one = layout(1, withDraft: false)
+    let oneWithDraft = layout(1, withDraft: true)
+    let newestID = try task11Value(segments.last?.segmentID)
+    let threePrimary = task11PrimaryLines(three, segmentID: newestID)
+    try task11Require(Set(three.lines.compactMap(\.segmentID)).count == 3, "displayCount did not bound visible history")
+    try task11Require(
+        task11PrimaryLines(one, segmentID: newestID).map(\.baseline) == threePrimary.map(\.baseline),
+        "changing displayCount moved the primary translation"
+    )
+    try task11Require(Set(one.lines.compactMap(\.segmentID)) == [newestID], "displayCount 1 kept older history")
+    try task11Require(
+        task11PrimaryLines(oneWithDraft, segmentID: newestID).map(\.baseline) == threePrimary.map(\.baseline),
+        "showing a draft moved the primary translation"
+    )
+    try task11Require(
+        oneWithDraft.lines.contains { $0.role == .draft && $0.segmentID == draft.segmentID },
+        "displayCount 1 dropped the draft instead of prioritizing it with the primary"
+    )
+}
+
+private func checkLongDraftUsesDraftAreaWithoutOverlappingStatus() throws {
+    let size = CGSize(width: 320, height: 180)
+    let identity = task11Identity()
+    let settled = task11PresentationSegment(
+        id: UUID(),
+        source: "Settled.",
+        translation: "主句定稿",
+        stability: .final,
+        start: 0
+    )
+    let draft = task11PresentationSegment(
+        id: UUID(),
+        source: "A long unsettled sentence.",
+        translation: String(repeating: "很长的草稿还会继续修订", count: 8),
+        stability: .provisional,
+        start: 1_000
+    )
+    let layout = SubtitleLayout(
+        snapshot: SubtitleSnapshot(
+            identity: identity,
+            segments: [settled, draft],
+            displayCount: 3,
+            displayStyle: .translationOnly,
+            effectiveMode: .ai,
+            status: .processingSlowly
+        ),
+        size: size
+    )
+    let status = try task11Value(layout.lines.first { $0.role == .status })
+    let draftLines = layout.lines.filter { $0.role == .draft }
+    try task11Require(!draftLines.isEmpty, "the long draft was dropped instead of entering the draft area")
+    try task11Require(
+        draftLines.allSatisfy { $0.baseline.y > status.baseline.y },
+        "the draft area overlapped the fixed status area"
+    )
+    try task11Require(
+        draftLines.last?.text.hasSuffix("…") == true,
+        "an overlong draft was cut without an ellipsis"
+    )
+}
+
 private func checkPiPTextKeepsReadableProportions() throws {
     let snapshot = task11Snapshot(segments: [task11Segment(source: "日本語", translation: "简体中文")])
     let small = SubtitleLayout(snapshot: snapshot, size: CGSize(width: 320, height: 180))
@@ -174,6 +620,14 @@ func runSubtitleLayoutChecks() throws {
     try checkPiPTextKeepsReadableProportions()
     try checkNewestReadableLinesWin()
     try checkLayoutHandlesEmptyNewlinesAndZeroSize()
+    try checkPrimaryTranslationStaysFixedAcrossDraftsAndStatus()
+    try checkUnsettledFirstSentenceNeverOccupiesTheWhiteSlot()
+    try checkNewFinalReplacesPrimaryInPlaceAndLateOldFinalCannotStealIt()
+    try checkAIStreamingDraftNeverReplacesSettledPrimary()
+    try checkFinalRevisionKeepsPreviousPrimaryAndLocalBadge()
+    try checkBilingualSourceStaysAbovePrimaryAndTranslationOnlyOmitsIt()
+    try checkDisplayCountPreservesPrimaryAndDraftWithoutScrolling()
+    try checkLongDraftUsesDraftAreaWithoutOverlappingStatus()
 }
 
 final class Task11Clock: MonotonicClock, Sendable {
@@ -562,7 +1016,7 @@ private struct Task11HostChecks {
         try runSubtitleLayoutChecks()
         try await runSubtitleRendererChecks()
         try await runPiPCoordinatorChecks()
-        print("16 TASK-11 host checks passed; no SDK/device behavior tested.")
+        print("TASK-11 host checks passed; no SDK/device behavior tested.")
     }
 }
 #else
@@ -577,7 +1031,7 @@ struct SubtitleLayoutTests {
                 displayStyle: .bilingual, effectiveMode: .ai, status: .listening)
             return SubtitleLayoutInput(snapshot: snapshot).segments.first?.translationText
         }
-        #expect(label(.provisional, .local) == "更新中 · 甲")
+        #expect(label(.provisional, .local) == "甲")
         #expect(label(.final, .local) == "本地 · 甲")
         #expect(label(.final, .ai) == "甲")
     }
@@ -585,6 +1039,30 @@ struct SubtitleLayoutTests {
     @Test func testPiPTextKeepsReadableProportions() throws { try checkPiPTextKeepsReadableProportions() }
     @Test func testNewestReadableLinesWin() throws { try checkNewestReadableLinesWin() }
     @Test func testLayoutHandlesEmptyNewlinesAndZeroSize() throws { try checkLayoutHandlesEmptyNewlinesAndZeroSize() }
+    @Test func testPrimaryTranslationStaysFixedAcrossDraftsAndStatus() throws {
+        try checkPrimaryTranslationStaysFixedAcrossDraftsAndStatus()
+    }
+    @Test func testUnsettledFirstSentenceNeverOccupiesTheWhiteSlot() throws {
+        try checkUnsettledFirstSentenceNeverOccupiesTheWhiteSlot()
+    }
+    @Test func testNewFinalReplacesPrimaryInPlaceAndLateOldFinalCannotStealIt() throws {
+        try checkNewFinalReplacesPrimaryInPlaceAndLateOldFinalCannotStealIt()
+    }
+    @Test func testAIStreamingDraftNeverReplacesSettledPrimary() throws {
+        try checkAIStreamingDraftNeverReplacesSettledPrimary()
+    }
+    @Test func testFinalRevisionKeepsPreviousPrimaryAndLocalBadge() throws {
+        try checkFinalRevisionKeepsPreviousPrimaryAndLocalBadge()
+    }
+    @Test func testBilingualSourceStaysAbovePrimaryAndTranslationOnlyOmitsIt() throws {
+        try checkBilingualSourceStaysAbovePrimaryAndTranslationOnlyOmitsIt()
+    }
+    @Test func testDisplayCountPreservesPrimaryAndDraftWithoutScrolling() throws {
+        try checkDisplayCountPreservesPrimaryAndDraftWithoutScrolling()
+    }
+    @Test func testLongDraftUsesDraftAreaWithoutOverlappingStatus() throws {
+        try checkLongDraftUsesDraftAreaWithoutOverlappingStatus()
+    }
     @Test @MainActor func testDisplayChangesDoNotRestartPipeline() async throws {
         try await checkDisplayChangesDoNotRestartPipeline()
     }
