@@ -963,6 +963,18 @@ func task11WaitUntil(_ predicate: @MainActor () -> Bool) async {
 }
 
 @MainActor
+func task11WaitUntilOrTimeout(
+    _ predicate: @MainActor () -> Bool,
+    iterations: Int = 1_000
+) async -> Bool {
+    for _ in 0..<iterations {
+        if predicate() { return true }
+        await Task.yield()
+    }
+    return predicate()
+}
+
+@MainActor
 private func checkDisplayChangesDoNotRestartPipeline() async throws {
     let clock = Task11Clock()
     let output = Task11FrameOutput()
@@ -1221,6 +1233,43 @@ actor Task11FrameBuilder: SubtitleFrameBuilding {
     }
 }
 
+actor Task11DelayedFrameBuilder: SubtitleFrameBuilding {
+    private let clock: Task11Clock
+    private let delayMilliseconds: UInt64
+
+    init(clock: Task11Clock, delayMilliseconds: UInt64) {
+        self.clock = clock
+        self.delayMilliseconds = delayMilliseconds
+    }
+
+    func make(
+        input: SubtitleLayoutInput,
+        size: CGSize,
+        presentationTimeStamp: CMTime
+    ) async throws -> SubtitleFrame {
+        try await make(
+            input: input,
+            motion: nil,
+            size: size,
+            presentationTimeStamp: presentationTimeStamp
+        )
+    }
+
+    func make(
+        input: SubtitleLayoutInput,
+        motion: SubtitleLayoutMotion?,
+        size: CGSize,
+        presentationTimeStamp: CMTime
+    ) async throws -> SubtitleFrame {
+        let nowMilliseconds = clock.now().uptimeNanoseconds / 1_000_000
+        clock.advance(toMilliseconds: nowMilliseconds + delayMilliseconds)
+        return try SubtitleFrame(
+            layout: SubtitleLayout(input: input, motion: motion, size: size),
+            presentationTimeStamp: presentationTimeStamp
+        )
+    }
+}
+
 @MainActor
 private func checkFrameBuildingUsesSingleSerializedWorker() async throws {
     let clock = Task11Clock()
@@ -1255,6 +1304,52 @@ private func checkFrameBuildingUsesSingleSerializedWorker() async throws {
     try task11Require(maximumActive == 1, "frame builders ran concurrently")
     try task11Require(calls <= 2, "stale frame work was not coalesced")
     try task11Require(!wasMainThread, "frame building remained on the main thread")
+}
+
+@MainActor
+private func checkMotionCadenceSurvivesBuildTime() async throws {
+    let clock = Task11Clock()
+    let output = Task11FrameOutput()
+    let builder = Task11DelayedFrameBuilder(clock: clock, delayMilliseconds: 40)
+    let size = CGSize(width: 480, height: 270)
+    let renderer = SubtitleRenderer(
+        output: output,
+        clock: clock,
+        builder: builder,
+        renderSize: size
+    )
+    let identity = task11Identity()
+    let first = task11PresentationSegment(
+        id: UUID(),
+        source: "First.",
+        translation: "第一句",
+        stability: .final,
+        start: 0
+    )
+    let second = task11PresentationSegment(
+        id: UUID(),
+        source: "Second.",
+        translation: "第二句",
+        stability: .final,
+        start: 1_000
+    )
+    task11Present(renderer, task11Snapshot(segments: [first], identity: identity))
+    await task11WaitUntil { output.frames.count == 1 }
+    task11Present(renderer, task11Snapshot(segments: [first, second], identity: identity))
+
+    clock.advance(toMilliseconds: 100)
+    let renderedAt100 = await task11WaitUntilOrTimeout { output.frames.count == 2 }
+    try task11Require(
+        renderedAt100,
+        "frame-build time delayed the next animation frame past the 100 ms cadence"
+    )
+
+    clock.advance(toMilliseconds: 200)
+    let renderedAt200 = await task11WaitUntilOrTimeout { output.frames.count == 3 }
+    try task11Require(
+        renderedAt200,
+        "slow frame builds accumulated into a lower-than-10-fps animation cadence"
+    )
 }
 
 @MainActor
@@ -1333,20 +1428,30 @@ private func checkConfirmationUsesSlowBoundedMotion() async throws {
     try task11Require(output.frames.count == 1, "motion frames exceeded the 10 fps limit")
 
     var expectedFrameCount = 1
+    var pendingBaselines: [CGFloat] = [fromPending.baseline.y]
     for milliseconds in stride(from: 100, through: 1_500, by: 100) {
         clock.advance(toMilliseconds: UInt64(milliseconds))
         expectedFrameCount += 1
         await task11WaitUntil { output.frames.count == expectedFrameCount }
+        let moving = try task11Value(output.visibleFrame).layout
+        let line = try task11Value(
+            task11TranslatedLines(moving, segmentID: pendingID).first
+        )
+        pendingBaselines.append(line.baseline.y)
         if milliseconds == 600 {
-            let moving = try task11Value(output.visibleFrame).layout
-            let line = try task11Value(
-                task11TranslatedLines(moving, segmentID: pendingID).first
-            )
             try task11Require(line.baseline.y > fromPending.baseline.y &&
                                 line.baseline.y < targetPending.baseline.y,
                               "the slow confirmation finished too early or jumped")
         }
     }
+    let travel = abs(targetPending.baseline.y - fromPending.baseline.y)
+    let largestStep = zip(pendingBaselines, pendingBaselines.dropFirst())
+        .map { abs($1 - $0) }
+        .max() ?? 0
+    try task11Require(
+        travel > 0 && largestStep <= travel * 0.14,
+        "one 100 ms animation frame moved too far and made the scroll visibly jump"
+    )
     try task11Require(output.frames.count <= 17,
                       "one confirmation produced an unbounded number of frames")
     let final = try task11Value(output.visibleFrame).layout
@@ -1434,7 +1539,7 @@ private func checkDraftRevisionDoesNotStartMotion() async throws {
 }
 
 @MainActor
-private func checkMidMotionConfirmationContinuesFromDisplayedFrame() async throws {
+private func checkMidMotionConfirmationReachesFocusBeforeNext() async throws {
     let clock = Task11Clock()
     let output = Task11FrameOutput()
     let renderer = SubtitleRenderer(output: output, clock: clock)
@@ -1486,36 +1591,100 @@ private func checkMidMotionConfirmationContinuesFromDisplayedFrame() async throw
         clock.advance(toMilliseconds: UInt64(milliseconds))
         await task11WaitUntil { output.frames.count == Int(milliseconds / 100) + 1 }
     }
-    let beforeSecondConfirmation = try task11Value(output.visibleFrame).layout
-    let secondBefore = try task11Value(
-        task11TranslatedLines(beforeSecondConfirmation, segmentID: secondID).first
-    )
     task11Present(renderer, snapshot([first, secondFinal, third]))
-    clock.advance(toMilliseconds: 400)
-    await task11WaitUntil { output.frames.count == 5 }
-    let afterSecondConfirmation = try task11Value(output.visibleFrame).layout
-    let secondAfter = try task11Value(
-        task11TranslatedLines(afterSecondConfirmation, segmentID: secondID).first
-    )
-    try task11Require(secondAfter.baseline.y >= secondBefore.baseline.y - 2,
-                      "a mid-motion confirmation jumped back to an earlier focus position")
-
-    var expectedFrameCount = 5
-    for milliseconds in stride(from: 500, through: 1_800, by: 100) {
+    for milliseconds in stride(from: 400, through: 1_500, by: 100) {
         clock.advance(toMilliseconds: UInt64(milliseconds))
-        expectedFrameCount += 1
-        await task11WaitUntil { output.frames.count == expectedFrameCount }
+        await task11WaitUntil { output.frames.count == Int(milliseconds / 100) + 1 }
     }
-    try task11Require(output.frames.count <= 21,
-                      "rapid confirmations queued an unbounded number of frames")
+    let atSecondFocus = try task11Value(output.visibleFrame).layout
+    try task11Require(
+        atSecondFocus.lines.filter { $0.role == .translation }.map(\.text).joined() == "第二句",
+        "a newer confirmation skipped the sentence that was still moving into focus"
+    )
+
+    for milliseconds in stride(from: 1_600, through: 3_000, by: 100) {
+        clock.advance(toMilliseconds: UInt64(milliseconds))
+        await task11WaitUntil { output.frames.count == Int(milliseconds / 100) + 1 }
+    }
+    try task11Require(output.frames.count <= 33,
+                      "queued confirmations produced an unbounded number of frames")
     let final = try task11Value(output.visibleFrame).layout
     let finalThird = try task11Value(final.lines.first { $0.role == .translation })
     try task11Require(finalThird.text == "第三句",
-                      "the latest confirmation did not become the final focus")
+                      "the queued confirmation did not become focus after the previous one settled")
     try task11Require(
         final.lines.contains { $0.segmentID == secondID && $0.role == .historyTranslation },
         "the previous focus did not settle into history after the second confirmation"
     )
+}
+
+@MainActor
+private func checkBurstConfirmationsEachReachFocus() async throws {
+    let clock = Task11Clock()
+    let output = Task11FrameOutput()
+    let renderer = SubtitleRenderer(output: output, clock: clock)
+    let identity = task11Identity()
+    let first = task11PresentationSegment(
+        id: UUID(),
+        source: "First.",
+        translation: "第一句",
+        stability: .final,
+        start: 0
+    )
+    let secondID = UUID()
+    let second = task11PresentationSegment(
+        id: secondID,
+        source: "Second.",
+        translation: "第二句",
+        stability: .final,
+        start: 1_000
+    )
+    let third = task11PresentationSegment(
+        id: UUID(),
+        source: "Third.",
+        translation: "第三句",
+        stability: .final,
+        start: 2_000
+    )
+    func snapshot(_ segments: [CaptionSegment]) -> SubtitleSnapshot {
+        SubtitleSnapshot(
+            identity: identity,
+            segments: segments,
+            displayCount: 4,
+            displayStyle: .translationOnly,
+            effectiveMode: .local,
+            status: .listening
+        )
+    }
+    task11Present(renderer, snapshot([first]))
+    await task11WaitUntil { output.frames.count == 1 }
+    task11Present(renderer, snapshot([first, second, third]))
+
+    for milliseconds in stride(from: 100, through: 1_500, by: 100) {
+        clock.advance(toMilliseconds: UInt64(milliseconds))
+        await task11WaitUntil { output.frames.count == Int(milliseconds / 100) + 1 }
+    }
+    let atSecondFocus = try task11Value(output.visibleFrame).layout
+    try task11Require(
+        atSecondFocus.lines.filter { $0.role == .translation }.map(\.text).joined() == "第二句",
+        "a burst of final segments sent the middle sentence straight to history"
+    )
+
+    for milliseconds in stride(from: 1_600, through: 3_000, by: 100) {
+        clock.advance(toMilliseconds: UInt64(milliseconds))
+        await task11WaitUntil { output.frames.count == Int(milliseconds / 100) + 1 }
+    }
+    let final = try task11Value(output.visibleFrame).layout
+    try task11Require(
+        final.lines.filter { $0.role == .translation }.map(\.text).joined() == "第三句",
+        "the final queued confirmation did not settle into focus"
+    )
+    try task11Require(
+        final.lines.contains { $0.segmentID == secondID && $0.role == .historyTranslation },
+        "a focused burst sentence did not move into history afterward"
+    )
+    try task11Require(output.frames.count <= 33,
+                      "a burst of confirmations queued an unbounded number of frames")
 }
 
 @MainActor
@@ -1565,9 +1734,11 @@ func runSubtitleRendererChecks() async throws {
     try await checkDuplicateSnapshotsUseHeartbeat()
     try await checkStaleSnapshotsCannotReplaceActiveSession()
     try await checkFrameBuildingUsesSingleSerializedWorker()
+    try await checkMotionCadenceSurvivesBuildTime()
     try await checkConfirmationUsesSlowBoundedMotion()
     try await checkDraftRevisionDoesNotStartMotion()
-    try await checkMidMotionConfirmationContinuesFromDisplayedFrame()
+    try await checkMidMotionConfirmationReachesFocusBeforeNext()
+    try await checkBurstConfirmationsEachReachFocus()
     try await checkClearCancelsActiveMotion()
 }
 
@@ -1663,14 +1834,20 @@ struct SubtitleLayoutTests {
     @Test @MainActor func testFrameBuildingUsesSingleSerializedWorker() async throws {
         try await checkFrameBuildingUsesSingleSerializedWorker()
     }
+    @Test @MainActor func testMotionCadenceSurvivesBuildTime() async throws {
+        try await checkMotionCadenceSurvivesBuildTime()
+    }
     @Test @MainActor func testConfirmationUsesSlowBoundedMotion() async throws {
         try await checkConfirmationUsesSlowBoundedMotion()
     }
     @Test @MainActor func testDraftRevisionDoesNotStartMotion() async throws {
         try await checkDraftRevisionDoesNotStartMotion()
     }
-    @Test @MainActor func testMidMotionConfirmationContinuesFromDisplayedFrame() async throws {
-        try await checkMidMotionConfirmationContinuesFromDisplayedFrame()
+    @Test @MainActor func testMidMotionConfirmationReachesFocusBeforeNext() async throws {
+        try await checkMidMotionConfirmationReachesFocusBeforeNext()
+    }
+    @Test @MainActor func testBurstConfirmationsEachReachFocus() async throws {
+        try await checkBurstConfirmationsEachReachFocus()
     }
     @Test @MainActor func testClearCancelsActiveMotion() async throws {
         try await checkClearCancelsActiveMotion()

@@ -183,3 +183,51 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
 - 真实 iPhone PiP 上的慢速动画丝滑度、是否仍有闪屏感、连续确认时的视觉连续性、同句修订、迟到历史、拖动、缩放和恢复行为待用户真机确认。
 - 当前渲染策略上限为 10 fps，慢速动画约 15 帧；测试证明节奏有界且位置连续，不能替代真机视觉流畅度验收。
 - G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证；安装与启动成功不能写成 G0 或真实 PiP 验收通过。
+
+---
+
+# TASK-11 真机卡顿与确认队列修复交接
+
+- 基线 commit：`4293ea5`（`main`）。
+- 任务分支 / commit：`codex/pip-focus-ab`；前置提交 `6318868`，本轮修复随本分支后续提交。
+- 前置报告：本文件上方“TASK-11 A+B 慢速三阶段滚动动画交接”。
+- 状态：待审查；已覆盖安装到已连接 iPhone，真机视觉与连续确认观感待用户确认。
+
+## 改动
+
+- 真机卡顿的根因有三处：原 `cubic-bezier(.22,.8,.2,1)` 在 10 fps 下首帧就推进约 25% 位移，造成明显跳步；下一帧从上一帧绘制完成时刻重新加 100 ms，绘制耗时被累计进帧间隔，实际帧率低于 10 fps；动画每帧重新计算目标文本换行和字体度量。
+- `LiveSubtitle/Presentation/SubtitleLayout.swift`：动画缓动改为 10 fps 下更平滑的 ease-in-out（`cubic-bezier(.37,0,.63,1)`），单帧最大位移由约 25% 降到约 11%；保留 1500 ms 确认／修订、420 ms 迟到历史动画和 10 fps 上限。新增可复用目标布局的插值入口。
+- `LiveSubtitle/Presentation/SubtitleRenderer.swift`：下一帧改按上一帧的调度时刻加 100 ms 计算，绘制耗时不再把动画帧率拖低；`SubtitleFrameBuilder` 按输入与尺寸缓存目标布局，避免每帧重新换行；`clear` 在 flush 后丢弃缓存，避免停止后保留字幕文本。
+- 确认焦点改为按源顺序排队：当前确认先完成升入焦点，下一段确认再开始，不再把连续确认直接合并到最新目标。一次快照中出现多段新 final 时也逐段经过中间焦点；迟到旧句仍只进历史，不抢焦点；当前焦点被移除或替换时静态替换到最新状态。
+- `LiveSubtitleTests/Presentation/SubtitleLayoutTests.swift`：新增帧间隔不被绘制耗时拖慢、单帧位移上限、快照突发多段确认逐段聚焦、动画中确认先到焦点再处理下一段等回归；`SubtitleLayoutTests` 由 29 项增至 31 项。
+- 未修改 Session、Scheduling、AI、公共 Contracts、Config、Xcode 工程或 App 装配。
+
+## AI 模式出现“本地”的排查结论
+
+- 这不是模式选择被覆盖：`RuntimePolicy.aiProvisionalRequestLimit = 0`，provisional 段不会请求 AI，而是先用本地翻译；`RuntimePolicy.aiFinalRequestLimit = 1`，每段 final 最多请求一次 AI，同一段后续 final 修订由本地更新，`TranslationScheduler.allowsAI` 会保留实际 provider。
+- `SubtitleLayoutInput.marked` 只在 `effectiveMode == .ai` 且该段 `provider == .local` 时添加“本地 ·”前缀，表示这是 AI 全局模式下的单段本地结果。突然说一大段话会增加同段 final 修订次数，因此更容易触发该路径；AI final 尚未返回时也可能暂时显示上一份本地草稿。
+- 若 AI 全局故障，`effectiveMode` 会变为 `.localFallback`，字幕状态行显示“AI 不可用，已切换本地”，设置页给出失败原因和“恢复 AI”；这与单段“本地 ·”标记不是同一条路径。
+- 本轮未修改该策略。若产品希望同一段每次 final 修订都重新请求 AI，需要集成人调整 `RuntimePolicy.aiFinalRequestLimit`、正式方案 §10.1 与调度测试；不能只在 Presentation 层改标记冒充 AI。
+
+## 验证
+
+| 命令或设备步骤 | 环境 / 用例数 | 结果 | 未通过原因 |
+| --- | --- | --- | --- |
+| `TASK11_HOST_CHECK` 同源行为检查 | Swift 6 严格并发、warnings-as-errors | 最终实现通过 | 不执行真实 AVKit／设备行为 |
+| `./scripts/test.sh '<simulator-UDID>' -only-testing:LiveSubtitleTests/SubtitleLayoutTests` | iOS 27.3 模拟器 / iPhone 17；31 项 | 31 项通过 | 模拟器布局证据，不证明真机观感 |
+| `./scripts/test.sh '<simulator-UDID>' -parallel-testing-enabled NO -only-testing:LiveSubtitleTests CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-` | iOS 27.3 模拟器 / iPhone 17；31 suites / 264 tests | 264 项全部通过 | 模拟器行为证据，不代替真机链路 |
+| `./scripts/verify.sh` | 文档、plist、工程、device-debug、device-release、simulator-tests | 退出码 0，全部通过 | 构建证据，不代替行为测试或 G0 |
+| 自动开发签名真机 Debug 构建 | 已连接 iPhone 17 Pro | 构建成功；`codesign --verify --deep --strict` 通过 | 构建与签名证据 |
+| `xcrun devicectl device install app` | 同一设备；本轮构建包 | 覆盖安装成功 | 安装证据 |
+| `xcrun devicectl device process launch` | 同一设备；解锁后启动本轮构建包 | 启动成功 | 仅安装启动证据，不是 G0 或真实 PiP 视觉验收 |
+
+## 契约请求
+
+- 无公共 Contracts 变化，无需集成人修改 App 装配。
+- 请集成人同步正式设计文档：§12.1 补充 10 fps 下使用平滑 ease-in-out、按调度时刻维持帧间隔、确认按源顺序逐段聚焦且不跳过中间焦点；§10.1 的“本地 ·”单段标记规则保持现状。
+
+## 未验证与已知问题
+
+- 真实 iPhone PiP 上新的滚动观感、单帧步进是否仍显卡顿、突发多段 final 是否逐段经过焦点，待用户真机确认。
+- 当前仍受 `RuntimePolicy.maximumRenderFPS = 10` 限制；本轮改善的是每帧位移分布、帧间隔稳定性和布局缓存，不把帧率提高写成已实现。
+- 真实 AI 服务下的“本地 ·”出现场景、全局回退原因、G0、Chrome 播放器冲突和后台持续显示仍未验证。

@@ -148,16 +148,26 @@ protocol SubtitleFrameBuilding: Sendable {
         size: CGSize,
         presentationTimeStamp: CMTime
     ) async throws -> SubtitleFrame
+
+    func discardCachedLayout() async
+}
+
+extension SubtitleFrameBuilding {
+    func discardCachedLayout() async {}
 }
 
 actor SubtitleFrameBuilder: SubtitleFrameBuilding {
+    private var cachedInput: SubtitleLayoutInput?
+    private var cachedSize: CGSize = .zero
+    private var cachedLayout: SubtitleLayout?
+
     func make(
         input: SubtitleLayoutInput,
         size: CGSize,
         presentationTimeStamp: CMTime
     ) async throws -> SubtitleFrame {
         try SubtitleFrame(
-            layout: SubtitleLayout(input: input, size: size),
+            layout: targetLayout(input: input, size: size),
             presentationTimeStamp: presentationTimeStamp
         )
     }
@@ -168,10 +178,28 @@ actor SubtitleFrameBuilder: SubtitleFrameBuilding {
         size: CGSize,
         presentationTimeStamp: CMTime
     ) async throws -> SubtitleFrame {
-        try SubtitleFrame(
-            layout: SubtitleLayout(input: input, motion: motion, size: size),
+        let target = targetLayout(input: input, size: size)
+        return try SubtitleFrame(
+            layout: motion.map { SubtitleLayout(motion: $0, target: target) } ?? target,
             presentationTimeStamp: presentationTimeStamp
         )
+    }
+
+    func discardCachedLayout() async {
+        cachedInput = nil
+        cachedSize = .zero
+        cachedLayout = nil
+    }
+
+    private func targetLayout(input: SubtitleLayoutInput, size: CGSize) -> SubtitleLayout {
+        if cachedInput == input, cachedSize == size, let cachedLayout {
+            return cachedLayout
+        }
+        let layout = SubtitleLayout(input: input, size: size)
+        cachedInput = input
+        cachedSize = size
+        cachedLayout = layout
+        return layout
     }
 }
 
@@ -228,6 +256,7 @@ final class SubtitleRenderer: SubtitleRendering {
         let sessionID: UUID
         let input: SubtitleLayoutInput
         let size: CGSize
+        let scheduledUptime: UInt64
         let presentationTimeStamp: CMTime
         let motion: SubtitleLayoutMotion?
         let completesMotion: Bool
@@ -242,7 +271,8 @@ final class SubtitleRenderer: SubtitleRendering {
     private let builder: any SubtitleFrameBuilding
     private var renderSize: CGSize
     private var activeSessionID: UUID?
-    private var acceptedInput: SubtitleLayoutInput?
+    private var latestInput: SubtitleLayoutInput?
+    private var focusedSegmentID: UUID?
     private var renderedInput: SubtitleLayoutInput?
     private var activeMotion: ActiveMotion?
     private var lastEnqueuedLayout: SubtitleLayout?
@@ -251,6 +281,7 @@ final class SubtitleRenderer: SubtitleRendering {
     private var workID: UInt64 = 0
     private var isComputing = false
     private var lastRenderUptime: UInt64?
+    private var lastFrameScheduledUptime: UInt64?
     private var ptsOrigin: UInt64?
     private var lastPTSTick: Int64?
 
@@ -304,19 +335,22 @@ final class SubtitleRenderer: SubtitleRendering {
         let token = workID
         await clearTask?.value
         let input = SubtitleLayoutInput(waitingForAudio: ())
+        let scheduledUptime = clock.now().uptimeNanoseconds
         let frame = try await builder.make(
             input: input,
             motion: nil,
             size: renderSize,
-            presentationTimeStamp: nextPTS(now: clock.now().uptimeNanoseconds)
+            presentationTimeStamp: nextPTS(now: scheduledUptime)
         )
         try Task.checkCancellation()
         guard activeSessionID == sessionID, workID == token else { throw CancellationError() }
         try output.enqueue(frame)
-        acceptedInput = input
+        latestInput = input
+        focusedSegmentID = nil
         renderedInput = input
         lastEnqueuedLayout = frame.layout
         lastRenderUptime = clock.now().uptimeNanoseconds
+        lastFrameScheduledUptime = scheduledUptime
         scheduleNext()
     }
 
@@ -329,10 +363,15 @@ final class SubtitleRenderer: SubtitleRendering {
     func present(_ snapshot: SubtitleSnapshot) {
         guard activeSessionID == snapshot.identity.sessionID else { return }
         let input = SubtitleLayoutInput(snapshot: snapshot)
-        guard input != acceptedInput else { return }
-        let previousTarget = acceptedInput
-        acceptedInput = input
-        updateMotion(previousTarget: previousTarget, to: input)
+        guard input != latestInput else { return }
+        latestInput = input
+        let committed = input.committedSegmentIDs
+        if let focusedSegmentID, !committed.contains(focusedSegmentID) {
+            self.focusedSegmentID = committed.last
+        } else if focusedSegmentID == nil, let first = committed.first {
+            focusedSegmentID = lastEnqueuedLayout == nil ? committed.last : first
+        }
+        reconcileMotion()
         invalidateInFlightAndSchedule()
     }
 
@@ -340,7 +379,7 @@ final class SubtitleRenderer: SubtitleRendering {
         guard size.width > 0, size.height > 0, size != renderSize else { return }
         renderSize = size
         activeMotion = nil
-        guard acceptedInput != nil else { return }
+        guard latestInput != nil else { return }
         invalidateInFlightAndSchedule()
     }
 
@@ -350,17 +389,21 @@ final class SubtitleRenderer: SubtitleRendering {
             renderTask?.cancel()
             renderTask = nil
         }
-        acceptedInput = nil
+        latestInput = nil
+        focusedSegmentID = nil
         renderedInput = nil
         activeMotion = nil
         lastEnqueuedLayout = nil
         lastRenderUptime = nil
+        lastFrameScheduledUptime = nil
         ptsOrigin = nil
         lastPTSTick = nil
+        let builder = self.builder
         let previousClear = clearTask
-        clearTask = Task { [output] in
+        clearTask = Task { [output, builder] in
             await previousClear?.value
             await output.flush()
+            await builder.discardCachedLayout()
         }
     }
 
@@ -371,34 +414,90 @@ final class SubtitleRenderer: SubtitleRendering {
         await renderTask?.value
     }
 
-    private func updateMotion(
-        previousTarget: SubtitleLayoutInput?,
-        to input: SubtitleLayoutInput
-    ) {
-        if let active = activeMotion {
-            if active.target.primarySignature == input.primarySignature {
-                activeMotion?.target = input
-                return
-            }
-            if active.startUptime == lastRenderUptime {
-                activeMotion = nil
-                return
-            }
-        } else if previousTarget != renderedInput {
+    private var currentDesiredInput: SubtitleLayoutInput? {
+        guard let latestInput else { return nil }
+        return latestInput.focusing(on: focusedSegmentID)
+    }
+
+    private func reconcileMotion() {
+        guard let latestInput else {
             activeMotion = nil
             return
         }
-        guard let previousTarget,
-              let kind = motionKind(from: previousTarget, to: input),
+
+        if let active = activeMotion {
+            let desired = currentDesiredInput
+            if let desired, active.target.primarySignature == desired.primarySignature {
+                activeMotion?.target = desired
+                return
+            }
+            if let desired,
+               active.kind == .confirmation,
+               active.target.primarySignature?.segmentID == desired.primarySignature?.segmentID {
+                activeMotion?.target = desired
+                return
+            }
+            if let desired,
+               let fromLayout = lastEnqueuedLayout,
+               fromLayout.size == renderSize {
+                if let kind = motionKind(from: active.target, to: desired) {
+                    startMotion(from: fromLayout, to: desired, kind: kind)
+                } else {
+                    activeMotion = nil
+                }
+            } else {
+                activeMotion = nil
+            }
+            return
+        }
+
+        let committed = latestInput.committedSegmentIDs
+        if let focus = focusedSegmentID {
+            if lastEnqueuedLayout != nil,
+               let index = committed.firstIndex(of: focus),
+               index + 1 < committed.count {
+                focusedSegmentID = committed[index + 1]
+            } else if !committed.contains(focus) {
+                focusedSegmentID = committed.last
+            }
+        } else if let first = committed.first {
+            focusedSegmentID = lastEnqueuedLayout == nil ? committed.last : first
+        }
+
+        guard let desired = currentDesiredInput,
+              let renderedInput,
+              let kind = motionKind(from: renderedInput, to: desired),
               let fromLayout = lastEnqueuedLayout,
               fromLayout.size == renderSize else {
             activeMotion = nil
             return
         }
+        startMotion(from: fromLayout, to: desired, kind: kind)
+    }
+
+    private func advanceFocusIfNeeded() {
+        guard let latestInput,
+              let focus = focusedSegmentID else { return }
+        let committed = latestInput.committedSegmentIDs
+        guard let index = committed.firstIndex(of: focus),
+              index + 1 < committed.count else { return }
+        focusedSegmentID = committed[index + 1]
+        guard let desired = currentDesiredInput,
+              let fromLayout = lastEnqueuedLayout,
+              fromLayout.size == renderSize else { return }
+        let kind = motionKind(from: renderedInput ?? desired, to: desired) ?? .confirmation
+        startMotion(from: fromLayout, to: desired, kind: kind)
+    }
+
+    private func startMotion(
+        from layout: SubtitleLayout,
+        to input: SubtitleLayoutInput,
+        kind: SubtitleMotionKind
+    ) {
         let now = clock.now().uptimeNanoseconds
         let duration: UInt64 = kind == .historyOnly ? 420_000_000 : 1_500_000_000
         activeMotion = ActiveMotion(
-            from: fromLayout,
+            from: layout,
             target: input,
             kind: kind,
             startUptime: now,
@@ -415,6 +514,11 @@ final class SubtitleRenderer: SubtitleRendering {
         }
         guard let new = to.primarySignature else { return nil }
         guard let old = from.primarySignature else { return .confirmation }
+        guard to.segments.contains(where: {
+            $0.segmentID == old.segmentID && $0.kind == .committed
+        }) else {
+            return nil
+        }
         return old.segmentID == new.segmentID ? .revision : .confirmation
     }
 
@@ -427,8 +531,8 @@ final class SubtitleRenderer: SubtitleRendering {
     }
 
     private var needsStaticRender: Bool {
-        guard let acceptedInput else { return false }
-        return acceptedInput != renderedInput || lastEnqueuedLayout?.size != renderSize
+        guard let desired = currentDesiredInput else { return false }
+        return desired != renderedInput || lastEnqueuedLayout?.size != renderSize
     }
 
     private func scheduleNext() {
@@ -436,7 +540,7 @@ final class SubtitleRenderer: SubtitleRendering {
         let now = clock.now().uptimeNanoseconds
         let interval = UInt64(1_000_000_000 / max(RuntimePolicy.maximumRenderFPS, 1))
         if activeMotion != nil || needsStaticRender {
-            let deadline = lastRenderUptime.map { max(now, $0 &+ interval) } ?? now
+            let deadline = lastFrameScheduledUptime.map { max(now, $0 &+ interval) } ?? now
             startTask(deadline: deadline)
         } else if renderedInput != nil, let lastRenderUptime {
             startTask(deadline: lastRenderUptime &+ 1_000_000_000)
@@ -459,7 +563,8 @@ final class SubtitleRenderer: SubtitleRendering {
             } catch {
                 return
             }
-            guard let self, self.workID == expectedWork, let job = self.makeJob() else { return }
+            guard let self, self.workID == expectedWork,
+                  let job = self.makeJob(scheduledUptime: deadline) else { return }
             self.isComputing = true
             do {
                 let frame = try await self.builder.make(
@@ -475,7 +580,7 @@ final class SubtitleRenderer: SubtitleRendering {
         }
     }
 
-    private func makeJob() -> RenderJob? {
+    private func makeJob(scheduledUptime: UInt64) -> RenderJob? {
         guard let activeSessionID else { return nil }
         let now = clock.now().uptimeNanoseconds
         if let motion = activeMotion {
@@ -487,6 +592,7 @@ final class SubtitleRenderer: SubtitleRendering {
                 sessionID: activeSessionID,
                 input: motion.target,
                 size: renderSize,
+                scheduledUptime: scheduledUptime,
                 presentationTimeStamp: nextPTS(now: now),
                 motion: SubtitleLayoutMotion(
                     from: motion.from,
@@ -496,11 +602,12 @@ final class SubtitleRenderer: SubtitleRendering {
                 completesMotion: progress >= 1
             )
         }
-        guard let input = acceptedInput else { return nil }
+        guard let input = currentDesiredInput else { return nil }
         return RenderJob(
             sessionID: activeSessionID,
             input: input,
             size: renderSize,
+            scheduledUptime: scheduledUptime,
             presentationTimeStamp: nextPTS(now: now),
             motion: nil,
             completesMotion: false
@@ -517,13 +624,16 @@ final class SubtitleRenderer: SubtitleRendering {
             try output.enqueue(frame)
             lastEnqueuedLayout = frame.layout
             lastRenderUptime = clock.now().uptimeNanoseconds
+            lastFrameScheduledUptime = job.scheduledUptime
             if job.motion == nil {
                 renderedInput = job.input
+                advanceFocusIfNeeded()
             } else if job.completesMotion {
                 if activeMotion?.target == job.input {
                     activeMotion = nil
+                    renderedInput = job.input
+                    advanceFocusIfNeeded()
                 }
-                renderedInput = job.input
             }
             scheduleNext()
         } catch {

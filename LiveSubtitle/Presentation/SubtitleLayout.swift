@@ -29,6 +29,17 @@ struct SubtitleLayoutInput: Equatable, Sendable {
     let translationOnly: Bool
     let statusText: String?
 
+    var committedSegmentIDs: [UUID] {
+        segments.compactMap { segment in
+            guard segment.kind == .committed,
+                  let translation = segment.translationText,
+                  !translation.isEmpty else {
+                return nil
+            }
+            return segment.segmentID
+        }
+    }
+
     struct PrimarySignature: Equatable, Sendable {
         let segmentID: UUID
         let translationText: String
@@ -76,6 +87,18 @@ struct SubtitleLayoutInput: Equatable, Sendable {
         statusText = "等待声音"
     }
 
+    init(
+        segments: [Segment],
+        displayCount: Int,
+        translationOnly: Bool,
+        statusText: String?
+    ) {
+        self.segments = segments
+        self.displayCount = displayCount
+        self.translationOnly = translationOnly
+        self.statusText = statusText
+    }
+
     init(snapshot: SubtitleSnapshot) {
         segments = snapshot.segments.map { segment in
             let presentation: (text: String?, kind: SegmentKind)
@@ -118,6 +141,24 @@ struct SubtitleLayoutInput: Equatable, Sendable {
         case .stopping: statusText = "正在停止"
         case .failed: statusText = "字幕已停止"
         }
+    }
+
+    func focusing(on segmentID: UUID?) -> SubtitleLayoutInput {
+        guard let segmentID,
+              let index = segments.lastIndex(where: {
+                  $0.segmentID == segmentID && $0.kind == .committed
+              }) else {
+            return self
+        }
+        let focusedSegments = segments.enumerated().compactMap { offset, segment in
+            offset <= index || segment.kind == .draft ? segment : nil
+        }
+        return SubtitleLayoutInput(
+            segments: focusedSegments,
+            displayCount: displayCount,
+            translationOnly: translationOnly,
+            statusText: statusText
+        )
     }
 
     private static func marked(
@@ -185,6 +226,22 @@ struct SubtitleLayout: Equatable, Sendable {
 
     init(input: SubtitleLayoutInput, size: CGSize) {
         self.init(input: input, motion: nil, size: size)
+    }
+
+    init(motion: SubtitleLayoutMotion, target: SubtitleLayout) {
+        self.size = target.size
+        if motion.progress <= 0 {
+            lines = motion.from.lines
+        } else if motion.progress >= 1 {
+            lines = target.lines
+        } else {
+            lines = Self.motionLines(
+                from: motion.from,
+                to: target,
+                kind: motion.kind,
+                progress: motion.progress
+            )
+        }
     }
 
     init(input: SubtitleLayoutInput, motion: SubtitleLayoutMotion?, size: CGSize) {
@@ -679,13 +736,13 @@ struct SubtitleLayout: Equatable, Sendable {
         var high: CGFloat = 1
         for _ in 0..<12 {
             let mid = (low + high) / 2
-            if cubic(mid, 0.22, 0.2) < target {
+            if cubic(mid, 0.37, 0.63) < target {
                 low = mid
             } else {
                 high = mid
             }
         }
-        return cubic((low + high) / 2, 0.8, 1)
+        return cubic((low + high) / 2, 0, 1)
     }
 
     private static func cubic(_ value: CGFloat, _ first: CGFloat, _ second: CGFloat) -> CGFloat {
