@@ -26,6 +26,11 @@ struct TranslationJobQueue {
         return storage.remove(at: index)
     }
 
+    mutating func popLast(where predicate: (TranslationJob) -> Bool) -> TranslationJob? {
+        guard let index = storage.lastIndex(where: predicate) else { return nil }
+        return storage.remove(at: index)
+    }
+
     mutating func remove(jobID: UUID) -> TranslationJob? {
         guard let index = storage.firstIndex(where: { $0.jobID == jobID }) else { return nil }
         return storage.remove(at: index)

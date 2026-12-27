@@ -281,6 +281,63 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
 
 ---
 
+# TASK-11 PiP 高度自适应与翻译上移体验交接
+
+- 基线 commit：`4e03921`。
+- 任务分支 / commit：`codex/pip-focus-ab`；本轮修改尚未提交。
+- 前置报告：本文件上方“TASK-11 底部当前段与上方历史交互交接”；G0 仍未完成。
+- 状态：待审查；真机 PiP 视觉效果与真实 AI 延迟待复测。
+
+## 改动
+
+- 用户反馈 PiP 放大后没有展示更多历史，缩小时译文会一闪而过，且 AI 翻译希望更低延迟、当前结果看清后再自然上移为历史。本轮把布局改为按可用高度分配，并让最新可见段优先获得翻译调度。
+- `LiveSubtitle/Presentation/SubtitleLayout.swift`：删除固定“两条历史译文／一条历史原文”的硬编码上限，改为按 PiP 实际可用高度驱动。当前译文仍固定在底部、完整换行；当前原文使用剩余空间；历史按源时间从新到旧贪心填充可用高度。空间充足时同时展示历史译文与原文；空间不足时先省略历史原文，再仅在边界处截断最旧历史；大窗口可展示更多历史，小窗口优先保留当前段和最近历史，不再因固定行数导致译文快速消失。
+- 同一布局在高度不足以容纳“当前译文 + 当前原文 + 至少一条历史译文”时，以二分搜索把字号从 `1.0` 平滑缩到 `0.5`，当前译文最低 `8.5`，原文／历史译文最低 `7.2`，历史原文最低 `7.0`；优先保证当前段可读并尽量保留最近历史。
+- `SubtitleLayout` 仍为状态行预留高度，即使状态暂时不显示也不改变底部当前位置；当前译文新增按可用高度计算的 `currentMaxLines`，极端长句在最小字号下也不会越过状态行或窗口顶部，仅在最后一行显示省略号。
+- `LiveSubtitle/Presentation/SubtitleRenderer.swift`：同一段的修订直接原位替换，不产生重复历史或滚动动画；本地草稿被 AI 最终译文替换时不重复显示、不闪跳；新段到来时触发 `.confirmation` 上移动画（1000 ms），旧当前段平滑上移进入历史；仅历史更新使用 `.historyOnly`（300 ms）。动画帧率继续使用 `RuntimePolicy.maximumAnimationRenderFPS = 30`，静态保持 10 fps。
+- `LiveSubtitle/Translation/Scheduling/TranslationScheduler.swift`：并发槽释放时优先启动队列中最新的可运行任务（`queue.popLast(where:)`），降低当前可见句子的 AI 翻译等待；队列容量、AI 并发 2、本地并发 1、同段只保留最新版本、溢出丢弃最旧待处理任务、deadline 与回退语义均保持不变。
+- 新增／更新回归：`SubtitleLayoutTests` 增加大窗口利用历史空间、紧凑窗口保留当前与最近历史、缩放过程保留当前与历史、AI 最终替换不重复不滚动、极小窗口长译文截断不越界等检查；`TranslationSchedulerTests` 增加 `checkNewestQueuedFinalStartsFirst`，验证新 final 在旧排队 final 前启动。
+
+## 类型与装配
+
+- 无公共 `Contracts`、`Config`、Xcode 工程或 App 装配变化。
+- 仍只消费既有 `SubtitleSnapshot`／布局输入；Presentation 内部布局结构不新增跨模块 API。
+- 翻译调度只调整队列取任务顺序，不改变 `TranslationScheduling` 协议、translator 接口或公共模型。
+
+## 流、上限与取消
+
+- 仍使用既有有界事件通道、最近十段存储、`displayCount` 与 `RuntimePolicy.retainedSegmentLimit`；没有新增异步流、网络、持久化或日志。
+- 布局历史数量仍受可用高度和既有段上限约束；字号缩放下限为 `0.5`，不会无限缩小；当前段在极小窗口下按行数截断，避免覆盖状态行或越出 PiP。
+- 翻译队列仍最多保留 4 个未开始任务，溢出继续优先丢弃最旧待处理段；取消、代次／版本校验、deadline、故障回退和旧会话回调语义不变。
+
+## 验证
+
+| 命令或设备步骤 | 环境 / 用例数 | 结果 | 未通过原因 |
+| --- | --- | --- | --- |
+| `TASK11_HOST_CHECK` | Swift 6 严格并发、warnings-as-errors；Presentation 全套 | 全部通过 | 不执行真实 AVKit／设备行为 |
+| 同一 host checks，`-sanitize=address` / `-sanitize=thread` | TASK-11 全套 | 均通过 | 不包含真实媒体对象 |
+| `TASK10_HOST_CHECK` | Swift 6 严格并发、warnings-as-errors；19 项 | 全部通过 | 不执行 iOS SDK／真实 AI 服务 |
+| 同一 TASK-10 host checks，`-sanitize=address` / `-sanitize=thread` | 19 项 | 均通过 | 不包含真实网络请求 |
+| `TASK06_HOST_CHECK` | Swift 6 严格并发、warnings-as-errors；41 项 | 全部通过 | 不执行 iOS SDK／设备行为 |
+| 新增 `checkTinyWindowClampsOverflowingCurrentTranslation` | 先临时还原无限行数实现 | 先失败（当前译文越界／覆盖状态行），恢复 clamp 后通过 | 保留 RED→GREEN 证据 |
+| `./scripts/verify.sh` | 文档、plist、工程、device-debug、device-release、simulator-tests | 退出码 0，全部通过（沙箱外运行，Swift 宏插件需要系统服务） | 构建证据，不代替行为测试或 G0 |
+| `./scripts/test.sh 56236763-272E-4BFD-815B-DF3F8DC23799 -parallel-testing-enabled NO -only-testing:LiveSubtitleTests CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-` | iPhone 17 模拟器，iOS 27.3；31 suites / 284 tests | 284 项全部通过 | 模拟器行为证据，不代替真机 PiP 与真实 AI 验收 |
+
+## 契约请求
+
+- 无公共 `Contracts` 变化。
+- 请集成人同步正式方案 §12.1：PiP 历史按可用高度自适应，空间不足时按 0.5～1.0 缩放字号并设置最低可读字号；大窗口展示更多历史，小窗口保留当前段和最近历史；极小窗口不得让当前译文覆盖状态行或越出窗口。
+- 请集成人同步正式方案 §10.1：并发槽释放时优先执行最新可运行待翻译任务，队列溢出仍丢弃最旧待处理段。
+
+## 未验证与已知问题
+
+- 本轮没有完成真机 PiP 视觉验收；实际浮窗放大／缩小、长句连续到达、AI 最终替换本地草稿时的观感仍需用户真机复测。
+- 未连接真实 AI 服务，未验证真实网络延迟、P95 首译文耗时或服务故障回退；主机与模拟器测试只证明固定夹具下的布局、调度和动画逻辑。
+- 极端长译文在最小字号下仍可能受窗口高度限制，仅在最后一行省略；这是为保持状态行和窗口边界不越界而保留的兜底行为。
+- 本轮修改未提交、未推送；主工作区有他人未提交改动，本轮未触碰。G0 完整链路、Chrome 播放器冲突和后台持续显示仍未验证。
+
+---
+
 # TASK-11 动画 30 fps、帧耗时埋点与焦点换行交接
 
 - 基线 commit：`a41c3aa`。
@@ -439,4 +496,57 @@ swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
 - 已覆盖安装并启动到真机，但真实 Chrome 语音下的长句、连续多段和粗粒度时间戳场景仍需用户复测；本轮不能写成 G0 或真机语音链路通过。
 - 粗粒度时间戳 fallback 生成的是基于原事件区间的近似子区间，只用于分段顺序和显示；没有伪造新的识别内容，也不替代真实 SDK 时序证据。
 - 待确认区高度有限；极多待确认段无法全部同时显示时，布局优先保留最旧和最新段，中间段仍可能在视觉上暂不可见，但其字幕数据未被删除，确认后会按源顺序进入焦点／历史。
+- G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证。
+
+---
+
+# TASK-11 底部当前段与上方历史交互交接
+
+- 基线 commit：`4e03921`。
+- 任务分支 / commit：`codex/pip-focus-ab`；本轮修改尚未提交。
+- 前置报告：本文件上方“TASK-11 待确认队列与粗粒度长句保留交接”；G0 仍未完成。
+- 状态：待审查；已覆盖安装并启动到已连接 iPhone，真实 PiP 视觉效果待用户确认。
+
+## 改动
+
+- 用户确认新的交互：最下方显示最新当前段（包含尚未确认的译文），白色高亮、大字；它上方依次排列更早的历史段，按源时间从旧到新向上排列，灰白色小字；新结果到来时旧当前段平滑上移进入历史，向上动效比之前稍快。
+- `LiveSubtitle/Presentation/SubtitleLayout.swift`：删除旧的固定主译文／草稿分区（`SegmentKind`、`committedSegmentIDs`、`focusing(on:)`、`.draft` 行角色）。最后一个可显示段作为底部当前段，使用 `.translation` 白色大字并完整换行（无省略号，必要时缩小字号）；更早段作为历史，按源时间排列，使用 `.historyTranslation` 灰白小字（双语时原文 `.historySource` 更小更灰）。
+- 历史空间不足时优先保留最新历史：先压缩掉历史原文，再按需省略最旧历史；底部当前段不会被历史挤掉。`displayCount` 约束历史数量上限为 `displayCount - 1`。未确认段进入底部当前位，不再等待 committed 焦点过滤。
+- 动画改为：旧当前译文进入历史时位置上移、字号缩小、灰度变灰；新当前译文从下方升起、由灰变白、透明度淡入；历史整体继续上移。同句译文内容变化不触发滚动；进入历史时若文本与历史目标不一致，使用旧块淡出、新块淡入的交叉过渡，避免重复和闪跳。
+- `LiveSubtitle/Presentation/SubtitleRenderer.swift`：移除 `focusedSegmentID`、`currentDesiredInput`、`advanceFocusIfNeeded()` 的旧焦点队列，始终直接渲染最新 `SubtitleLayoutInput`，当前段可以是 provisional／pending。动画时长由 1500 ms／420 ms 调整为 1000 ms（confirmation）／300 ms（historyOnly）；继续使用 `RuntimePolicy.maximumAnimationRenderFPS = 30` 的动画帧率与既有帧耗时埋点，静态重绘／心跳保持 10 fps。
+- `LiveSubtitleTests/Presentation/SubtitleLayoutTests.swift`：按新交互重写布局与动画断言，覆盖当前段固定在底部且未确认也占据底部、历史按源时间堆叠、长句完整换行不省略、突发多段最终全部进入历史且最新段在底部、动画中再次确认不跳帧、仅历史更新不移动当前段等；同步更新 Swift Testing 包装和主机检查入口。
+
+## 类型与装配
+
+- 无公共 Contracts、App 装配或 Xcode 工程变化。
+- Presentation 内部 `SubtitleLayoutInput.Segment` 精简为 `segmentID/sourceText/translationText`；删除内部类型 `SegmentKind` 及旧焦点相关 API，仅供 Presentation 与测试使用。
+
+## 流、上限与取消
+
+- 仍使用既有有界事件通道、最近十段存储、`displayCount` 与 `RuntimePolicy.retainedSegmentLimit` 上限；没有新增异步流、网络或持久化。
+- 新段出现时直接以最新输入重定位动画；动画中再次确认会从当前可见帧续接并重定位目标，不跳帧、不无界排队。
+- 主动取消、clear、旧会话回调和超时路径保持既有行为。
+
+## 验证
+
+| 命令或设备步骤 | 环境 / 用例数 | 结果 | 未通过原因 |
+| --- | --- | --- | --- |
+| `TASK11_HOST_CHECK` | Swift 6 严格并发、warnings-as-errors；Presentation 全套 | 全部通过 | 不执行真实 AVKit／设备行为 |
+| 同一 host checks，`-sanitize=address` / `-sanitize=thread` | TASK-11 全套 | 均通过 | 不包含真实媒体对象 |
+| `TASK06_HOST_CHECK` | Swift 6 严格并发、warnings-as-errors；41 项 | 全部通过 | 不执行 iOS SDK／设备行为 |
+| `./scripts/test.sh '<simulator-UDID>' -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-` | iOS 27.3 模拟器 / iPhone 17；31 suites / 278 tests | 278 项全部通过 | 模拟器行为证据，不代替真机语音链路 |
+| `./scripts/verify.sh` | 文档、plist、工程、device-debug、device-release、simulator-tests | 退出码 0，全部通过（沙箱外运行，Swift 宏插件需要系统服务） | 构建证据，不代替行为测试或 G0 |
+| 自动开发签名真机 Debug 构建 | 已连接 iPhone 17 Pro | 构建成功 | 构建与签名证据 |
+| `xcrun devicectl device install app` / `process launch` | 同一已连接设备；本轮构建包 | 覆盖安装并启动成功 | 仅安装启动证据，不是 G0 或真实 PiP 验收 |
+
+## 契约请求
+
+- 无公共 Contracts 变化。
+- 请集成人同步正式方案 §12.1：底部固定为最新当前段（含未确认译文），白色大字；更早段按源时间向上排列为灰白小字历史；确认／新段到来时旧当前段平滑上移进入历史，动画期间 30 fps。
+
+## 未验证与已知问题
+
+- 已覆盖安装并启动到真机，但真实 PiP 中三阶段上移动效、长句连续到达时的观感仍需用户复测。
+- 本轮只调整 Presentation 布局与动画节奏，未改变 AI 请求预算、翻译超时、Captions 分段或 Session 调度。
+- 当前 worktree 的改动未提交、未推送；主工作区有他人未提交改动，本轮未触碰。
 - G0 完整链路、真实 AI 服务、Chrome 播放器冲突和后台持续显示仍未验证。

@@ -362,7 +362,7 @@ actor TranslationScheduler: TranslationScheduling {
     private func pump() {
         guard accepting, pendingFailures.isEmpty else { return }
         let now = clock.now()
-        while accepting, pendingFailures.isEmpty, let job = queue.popFirst(where: { job in
+        while accepting, pendingFailures.isEmpty, let job = queue.popLast(where: { job in
             guard jobs[job.jobID] != nil else {
                 return false
             }

@@ -288,7 +288,6 @@ final class SubtitleRenderer: SubtitleRendering {
     private var renderSize: CGSize
     private var activeSessionID: UUID?
     private var latestInput: SubtitleLayoutInput?
-    private var focusedSegmentID: UUID?
     private var renderedInput: SubtitleLayoutInput?
     private var activeMotion: ActiveMotion?
     private var lastEnqueuedLayout: SubtitleLayout?
@@ -381,7 +380,6 @@ final class SubtitleRenderer: SubtitleRendering {
                 : 0
         ))
         latestInput = input
-        focusedSegmentID = nil
         renderedInput = input
         lastEnqueuedLayout = frame.layout
         lastRenderUptime = enqueueEnd
@@ -400,12 +398,6 @@ final class SubtitleRenderer: SubtitleRendering {
         let input = SubtitleLayoutInput(snapshot: snapshot)
         guard input != latestInput else { return }
         latestInput = input
-        let committed = input.committedSegmentIDs
-        if let focusedSegmentID, !committed.contains(focusedSegmentID) {
-            self.focusedSegmentID = committed.last
-        } else if focusedSegmentID == nil, let first = committed.first {
-            focusedSegmentID = lastEnqueuedLayout == nil ? committed.last : first
-        }
         reconcileMotion()
         invalidateInFlightAndSchedule()
     }
@@ -425,7 +417,6 @@ final class SubtitleRenderer: SubtitleRendering {
             renderTask = nil
         }
         latestInput = nil
-        focusedSegmentID = nil
         renderedInput = nil
         activeMotion = nil
         lastEnqueuedLayout = nil
@@ -449,11 +440,6 @@ final class SubtitleRenderer: SubtitleRendering {
         await renderTask?.value
     }
 
-    private var currentDesiredInput: SubtitleLayoutInput? {
-        guard let latestInput else { return nil }
-        return latestInput.focusing(on: focusedSegmentID)
-    }
-
     private func reconcileMotion() {
         guard let latestInput else {
             activeMotion = nil
@@ -461,67 +447,36 @@ final class SubtitleRenderer: SubtitleRendering {
         }
 
         if let active = activeMotion {
-            let desired = currentDesiredInput
-            if let desired, active.target.primarySignature == desired.primarySignature {
-                activeMotion?.target = desired
+            if active.target == latestInput {
                 return
             }
-            if let desired,
-               active.kind == .confirmation,
-               active.target.primarySignature?.segmentID == desired.primarySignature?.segmentID {
-                activeMotion?.target = desired
+            if active.target.primarySignature == latestInput.primarySignature {
+                activeMotion?.target = latestInput
                 return
             }
-            if let desired,
-               let fromLayout = lastEnqueuedLayout,
-               fromLayout.size == renderSize {
-                if let kind = motionKind(from: active.target, to: desired) {
-                    startMotion(from: fromLayout, to: desired, kind: kind)
-                } else {
-                    activeMotion = nil
-                }
+            if active.kind == .confirmation,
+               active.target.primarySignature?.segmentID == latestInput.primarySignature?.segmentID {
+                activeMotion?.target = latestInput
+                return
+            }
+            if let fromLayout = lastEnqueuedLayout,
+               fromLayout.size == renderSize,
+               let kind = motionKind(from: active.target, to: latestInput) {
+                startMotion(from: fromLayout, to: latestInput, kind: kind)
             } else {
                 activeMotion = nil
             }
             return
         }
 
-        let committed = latestInput.committedSegmentIDs
-        if let focus = focusedSegmentID {
-            if lastEnqueuedLayout != nil,
-               let index = committed.firstIndex(of: focus),
-               index + 1 < committed.count {
-                focusedSegmentID = committed[index + 1]
-            } else if !committed.contains(focus) {
-                focusedSegmentID = committed.last
-            }
-        } else if let first = committed.first {
-            focusedSegmentID = lastEnqueuedLayout == nil ? committed.last : first
-        }
-
-        guard let desired = currentDesiredInput,
-              let renderedInput,
-              let kind = motionKind(from: renderedInput, to: desired),
+        guard let renderedInput,
+              let kind = motionKind(from: renderedInput, to: latestInput),
               let fromLayout = lastEnqueuedLayout,
               fromLayout.size == renderSize else {
             activeMotion = nil
             return
         }
-        startMotion(from: fromLayout, to: desired, kind: kind)
-    }
-
-    private func advanceFocusIfNeeded() {
-        guard let latestInput,
-              let focus = focusedSegmentID else { return }
-        let committed = latestInput.committedSegmentIDs
-        guard let index = committed.firstIndex(of: focus),
-              index + 1 < committed.count else { return }
-        focusedSegmentID = committed[index + 1]
-        guard let desired = currentDesiredInput,
-              let fromLayout = lastEnqueuedLayout,
-              fromLayout.size == renderSize else { return }
-        let kind = motionKind(from: renderedInput ?? desired, to: desired) ?? .confirmation
-        startMotion(from: fromLayout, to: desired, kind: kind)
+        startMotion(from: fromLayout, to: latestInput, kind: kind)
     }
 
     private func startMotion(
@@ -530,7 +485,7 @@ final class SubtitleRenderer: SubtitleRendering {
         kind: SubtitleMotionKind
     ) {
         let now = clock.now().uptimeNanoseconds
-        let duration: UInt64 = kind == .historyOnly ? 420_000_000 : 1_500_000_000
+        let duration: UInt64 = kind == .historyOnly ? 300_000_000 : 1_000_000_000
         activeMotion = ActiveMotion(
             from: layout,
             target: input,
@@ -544,17 +499,20 @@ final class SubtitleRenderer: SubtitleRendering {
         from: SubtitleLayoutInput,
         to: SubtitleLayoutInput
     ) -> SubtitleMotionKind? {
-        if from.primarySignature == to.primarySignature {
-            return from.historySignatures == to.historySignatures ? nil : .historyOnly
+        if from.primarySignature != to.primarySignature {
+            if let old = from.primarySignature,
+               let new = to.primarySignature,
+               old.segmentID == new.segmentID {
+                return nil
+            }
+            return .confirmation
         }
-        guard let new = to.primarySignature else { return nil }
-        guard let old = from.primarySignature else { return .confirmation }
-        guard to.segments.contains(where: {
-            $0.segmentID == old.segmentID && $0.kind == .committed
-        }) else {
-            return nil
+        guard from.historySignatures != to.historySignatures else { return nil }
+        let oldIDs = Set(from.historySignatures.map(\.segmentID))
+        if to.historySignatures.contains(where: { !oldIDs.contains($0.segmentID) }) {
+            return .confirmation
         }
-        return old.segmentID == new.segmentID ? .revision : .confirmation
+        return .historyOnly
     }
 
     private func invalidateInFlightAndSchedule() {
@@ -566,8 +524,8 @@ final class SubtitleRenderer: SubtitleRendering {
     }
 
     private var needsStaticRender: Bool {
-        guard let desired = currentDesiredInput else { return false }
-        return desired != renderedInput || lastEnqueuedLayout?.size != renderSize
+        guard let latestInput else { return false }
+        return latestInput != renderedInput || lastEnqueuedLayout?.size != renderSize
     }
 
     private func scheduleNext() {
@@ -649,7 +607,7 @@ final class SubtitleRenderer: SubtitleRendering {
                 completesMotion: progress >= 1
             )
         }
-        guard let input = currentDesiredInput else { return nil }
+        guard let input = latestInput else { return nil }
         return RenderJob(
             sessionID: activeSessionID,
             input: input,
@@ -693,12 +651,10 @@ final class SubtitleRenderer: SubtitleRendering {
             lastFrameScheduledUptime = job.scheduledUptime
             if job.motion == nil {
                 renderedInput = job.input
-                advanceFocusIfNeeded()
             } else if job.completesMotion {
                 if activeMotion?.target == job.input {
                     activeMotion = nil
                     renderedInput = job.input
-                    advanceFocusIfNeeded()
                 }
             }
             scheduleNext()

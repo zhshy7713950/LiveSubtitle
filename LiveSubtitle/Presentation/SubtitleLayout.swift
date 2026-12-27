@@ -7,38 +7,20 @@ enum SubtitleLineRole: Equatable, Sendable {
     case source
     case historyTranslation
     case historySource
-    case draft
     case status
 }
 
 struct SubtitleLayoutInput: Equatable, Sendable {
-    enum SegmentKind: Equatable, Sendable {
-        case committed
-        case draft
-    }
-
     struct Segment: Equatable, Sendable {
         let segmentID: UUID
         let sourceText: String
         let translationText: String?
-        let kind: SegmentKind
     }
 
     let segments: [Segment]
     let displayCount: Int
     let translationOnly: Bool
     let statusText: String?
-
-    var committedSegmentIDs: [UUID] {
-        segments.compactMap { segment in
-            guard segment.kind == .committed,
-                  let translation = segment.translationText,
-                  !translation.isEmpty else {
-                return nil
-            }
-            return segment.segmentID
-        }
-    }
 
     struct PrimarySignature: Equatable, Sendable {
         let segmentID: UUID
@@ -51,10 +33,21 @@ struct SubtitleLayoutInput: Equatable, Sendable {
         let sourceText: String
     }
 
+    static func displayText(
+        for segment: Segment,
+        translationOnly: Bool
+    ) -> String? {
+        if let translation = segment.translationText, !translation.isEmpty {
+            return translation
+        }
+        guard !translationOnly else { return nil }
+        return segment.sourceText.isEmpty ? nil : segment.sourceText
+    }
+
     var primarySignature: PrimarySignature? {
         guard let segment = segments.last(where: {
-            $0.kind == .committed && !($0.translationText ?? "").isEmpty
-        }), let translationText = segment.translationText else {
+            Self.displayText(for: $0, translationOnly: translationOnly) != nil
+        }), let translationText = Self.displayText(for: segment, translationOnly: translationOnly) else {
             return nil
         }
         return PrimarySignature(segmentID: segment.segmentID, translationText: translationText)
@@ -62,20 +55,21 @@ struct SubtitleLayoutInput: Equatable, Sendable {
 
     var historySignatures: [HistorySignature] {
         guard let primaryIndex = segments.lastIndex(where: {
-            $0.kind == .committed && !($0.translationText ?? "").isEmpty
+            Self.displayText(for: $0, translationOnly: translationOnly) != nil
         }) else {
             return []
         }
         return segments[..<primaryIndex].compactMap { segment in
-            guard segment.kind == .committed,
-                  let translationText = segment.translationText,
-                  !translationText.isEmpty else {
+            guard let translationText = Self.displayText(
+                for: segment,
+                translationOnly: translationOnly
+            ) else {
                 return nil
             }
             return HistorySignature(
                 segmentID: segment.segmentID,
                 translationText: translationText,
-                sourceText: segment.sourceText
+                sourceText: translationOnly ? "" : segment.sourceText
             )
         }
     }
@@ -101,28 +95,19 @@ struct SubtitleLayoutInput: Equatable, Sendable {
 
     init(snapshot: SubtitleSnapshot) {
         segments = snapshot.segments.map { segment in
-            let presentation: (text: String?, kind: SegmentKind)
+            let text: String?
             switch segment.translationState {
-            case .translated(let text, let isFinal, _):
-                if segment.stability == .final, isFinal {
-                    presentation = (text, .committed)
-                } else {
-                    presentation = (text, .draft)
-                }
+            case .translated(let translated, _, _):
+                text = translated
             case .updating(let previousText, _):
-                if segment.stability == .final, let previousText {
-                    presentation = (previousText, .committed)
-                } else {
-                    presentation = (previousText, .draft)
-                }
+                text = previousText
             case .pending, .failed:
-                presentation = (nil, .draft)
+                text = nil
             }
             return Segment(
                 segmentID: segment.segmentID,
                 sourceText: segment.sourceText,
-                translationText: presentation.text,
-                kind: presentation.kind
+                translationText: text
             )
         }
         displayCount = snapshot.displayCount
@@ -135,24 +120,6 @@ struct SubtitleLayoutInput: Equatable, Sendable {
         case .stopping: statusText = "正在停止"
         case .failed: statusText = "字幕已停止"
         }
-    }
-
-    func focusing(on segmentID: UUID?) -> SubtitleLayoutInput {
-        guard let segmentID,
-              let index = segments.lastIndex(where: {
-                  $0.segmentID == segmentID && $0.kind == .committed
-              }) else {
-            return self
-        }
-        let focusedSegments = segments.enumerated().compactMap { offset, segment in
-            offset <= index || segment.kind == .draft ? segment : nil
-        }
-        return SubtitleLayoutInput(
-            segments: focusedSegments,
-            displayCount: displayCount,
-            translationOnly: translationOnly,
-            statusText: statusText
-        )
     }
 
 }
@@ -261,188 +228,248 @@ struct SubtitleLayout: Equatable, Sendable {
         }
 
         let typographyHeight = min(size.height, size.width * 9 / 16)
-        let mainSize = max(14.4, typographyHeight * 0.0828)
-        let sourceSize = max(10.8, typographyHeight * 0.0612)
-        let draftSize = max(10.8, typographyHeight * 0.0576)
-        let historySize = max(11.5, typographyHeight * 0.0684)
-        let historySourceSize = max(9.5, typographyHeight * 0.0504)
+        let preferredMainSize = max(14.4, typographyHeight * 0.0828)
+        let preferredSourceSize = max(10.8, typographyHeight * 0.0612)
+        let preferredHistorySize = max(11.5, typographyHeight * 0.0684)
+        let preferredHistorySourceSize = max(9.5, typographyHeight * 0.0504)
 
-        let mainMetrics = Self.metrics(for: .translation, size: mainSize)
-        let sourceMetrics = Self.metrics(for: .source, size: sourceSize)
-        let draftMetrics = Self.metrics(for: .draft, size: draftSize)
-        let statusMetrics = Self.metrics(for: .status, size: sourceSize)
+        struct Typography {
+            let main: CGFloat
+            let source: CGFloat
+            let history: CGFloat
+            let historySource: CGFloat
+        }
+
+        func typography(scale: CGFloat) -> Typography {
+            Typography(
+                main: max(8.5, preferredMainSize * scale),
+                source: max(7.2, preferredSourceSize * scale),
+                history: max(7.2, preferredHistorySize * scale),
+                historySource: max(7.0, preferredHistorySourceSize * scale)
+            )
+        }
+
         let groupGap = max(4, min(12, size.height * 0.022))
+        let historyBlockGap = max(2, min(6, size.height * 0.014))
 
         let displayCount = min(max(input.displayCount, 1), RuntimePolicy.retainedSegmentLimit)
-        let committed = input.segments.enumerated().filter {
-            $0.element.kind == .committed && Self.hasText($0.element.translationText)
-        }
-        let primaryEntry = committed.last
-        let primaryIndex = primaryEntry?.offset
-        let draftEntries = input.segments.compactMap { segment -> (segment: SubtitleLayoutInput.Segment, text: String)? in
-            guard segment.kind == .draft else { return nil }
-            let text = segment.translationText ?? (input.translationOnly ? nil : segment.sourceText)
-            guard let text, !text.isEmpty else { return nil }
+        let entries = input.segments.compactMap { segment -> (segment: SubtitleLayoutInput.Segment, text: String)? in
+            guard let text = SubtitleLayoutInput.displayText(
+                for: segment,
+                translationOnly: input.translationOnly
+            ), !text.isEmpty else { return nil }
             return (segment, text)
         }
-        let primary = primaryEntry?.element
-
-        let reservedSegmentCount = (primary == nil ? 0 : 1) + draftEntries.count
-        let historyLimit = max(0, displayCount - reservedSegmentCount)
-        let historyCandidates = committed
-            .filter { $0.offset < (primaryIndex ?? 0) }
-            .map(\.element)
-        let historySegments = historyLimit == 0 ? [] : Array(historyCandidates.suffix(historyLimit))
+        let currentEntry = entries.last
+        let historyLimit = currentEntry == nil ? 0 : max(0, displayCount - 1)
+        let historyEntries = historyLimit == 0
+            ? []
+            : Array(entries.dropLast().suffix(historyLimit))
+        let hasHistory = !historyEntries.isEmpty
 
         let contentTop = size.height - inset
-        let defaultMainTop = size.height * 0.58
-        let bottomSafeY = inset + statusMetrics.lineHeight + groupGap
-        let maximumFocusHeight = max(0, contentTop - bottomSafeY)
-        let minimumFocusSize = max(10.8, mainSize * 0.72)
-        let primaryGroup: DraftGroup
-        if let primary, let translation = primary.translationText, !translation.isEmpty {
-            primaryGroup = Self.fittedPrimaryGroup(
-                text: translation,
-                segmentID: primary.segmentID,
+        func requiredContentFits(_ typo: Typography) -> Bool {
+            let mainMetrics = Self.metrics(for: .translation, size: typo.main)
+            let sourceMetrics = Self.metrics(for: .source, size: typo.source)
+            let statusMetrics = Self.metrics(for: .status, size: typo.source)
+            let historyMetrics = Self.metrics(for: .historyTranslation, size: typo.history)
+            let available = contentTop - (inset + statusMetrics.lineHeight + groupGap)
+            guard available > 0 else { return false }
+            guard let currentEntry else { return true }
+            let currentLines = Self.wrap(
+                text: currentEntry.text,
+                role: .translation,
+                segmentID: currentEntry.segment.segmentID,
+                fontSize: typo.main,
                 width: contentWidth,
-                preferredSize: mainSize,
-                minimumSize: minimumFocusSize,
-                maximumHeight: maximumFocusHeight
+                maximumLines: .max
             )
-        } else {
-            primaryGroup = DraftGroup(lines: [])
+            var required = CGFloat(currentLines.count) * mainMetrics.lineHeight
+            if !input.translationOnly,
+               !currentEntry.segment.sourceText.isEmpty,
+               currentEntry.segment.sourceText != currentEntry.text {
+                required += max(2, groupGap * 0.5) + sourceMetrics.lineHeight
+            }
+            if hasHistory {
+                required += groupGap + historyMetrics.lineHeight
+            }
+            return required <= available
         }
-        let primaryHeight = primaryGroup.lines.isEmpty
-            ? CGFloat(2) * mainMetrics.lineHeight
-            : primaryGroup.height
-        let reservedDraftSlotHeight = draftMetrics.lineHeight + groupGap
-        let primaryTop = min(
-            contentTop,
-            max(
-                defaultMainTop,
-                bottomSafeY + reservedDraftSlotHeight + primaryHeight
-            )
-        )
-        let primaryBottom = primaryTop - primaryHeight
-        let draftTop = primaryBottom - groupGap
 
-        let hasSourceSlot = primary != nil && !input.translationOnly && !(primary?.sourceText.isEmpty ?? true)
-        let sourceSlotBottom = primaryTop + groupGap
-        let availableSourceHeight = max(0, contentTop - sourceSlotBottom)
-        let sourceLineLimit = min(
-            2,
-            Int((availableSourceHeight / sourceMetrics.lineHeight).rounded(.down))
-        )
-        let sourceGroup: DraftGroup
-        if hasSourceSlot, sourceLineLimit > 0, let primary {
-            sourceGroup = DraftGroup(lines: Self.wrap(
-                text: primary.sourceText,
-                role: .source,
-                segmentID: primary.segmentID,
-                fontSize: sourceSize,
+        let minimumScale: CGFloat = 0.5
+        var scale: CGFloat = 1
+        if !requiredContentFits(typography(scale: 1)) {
+            if requiredContentFits(typography(scale: minimumScale)) {
+                var low = minimumScale
+                var high: CGFloat = 1
+                for _ in 0..<12 {
+                    let mid = (low + high) / 2
+                    if requiredContentFits(typography(scale: mid)) {
+                        low = mid
+                    } else {
+                        high = mid
+                    }
+                }
+                scale = low
+            } else {
+                scale = minimumScale
+            }
+        }
+        let typo = typography(scale: scale)
+        let mainMetrics = Self.metrics(for: .translation, size: typo.main)
+        let sourceMetrics = Self.metrics(for: .source, size: typo.source)
+        let statusMetrics = Self.metrics(for: .status, size: typo.source)
+        let historyMetrics = Self.metrics(for: .historyTranslation, size: typo.history)
+        let historySourceMetrics = Self.metrics(for: .historySource, size: typo.historySource)
+        let bottomSafeY = inset + statusMetrics.lineHeight + groupGap
+
+        let currentGroup: DraftGroup
+        if let currentEntry {
+            let currentMaxLines = max(
+                1,
+                Int((max(0, contentTop - bottomSafeY) / mainMetrics.lineHeight).rounded(.down))
+            )
+            currentGroup = DraftGroup(lines: Self.wrap(
+                text: currentEntry.text,
+                role: .translation,
+                segmentID: currentEntry.segment.segmentID,
+                fontSize: typo.main,
                 width: contentWidth,
-                maximumLines: sourceLineLimit
+                maximumLines: currentMaxLines
             ))
         } else {
-            sourceGroup = DraftGroup(lines: [])
+            currentGroup = DraftGroup(lines: [])
         }
-        let sourceSlotTop = sourceSlotBottom + sourceGroup.height
-        let historyBottom = (sourceGroup.lines.isEmpty ? primaryTop : sourceSlotTop) + groupGap
+        let currentHeight = currentGroup.height
+        let currentTop = bottomSafeY + currentHeight
+
+        let needsCurrentSource: Bool
+        if let currentEntry,
+           !input.translationOnly,
+           !currentEntry.segment.sourceText.isEmpty,
+           currentEntry.segment.sourceText != currentEntry.text {
+            needsCurrentSource = true
+        } else {
+            needsCurrentSource = false
+        }
+        let currentSourceGap = needsCurrentSource ? max(2, groupGap * 0.5) : 0
+        let currentSourceGroup: DraftGroup
+        if needsCurrentSource, let currentEntry {
+            var sourceBudget = contentTop - (currentTop + currentSourceGap)
+            if hasHistory {
+                sourceBudget -= groupGap + historyMetrics.lineHeight
+            }
+            let sourceLineLimit = max(
+                0,
+                Int((max(0, sourceBudget) / sourceMetrics.lineHeight).rounded(.down))
+            )
+            if sourceLineLimit > 0 {
+                currentSourceGroup = DraftGroup(lines: Self.wrap(
+                    text: currentEntry.segment.sourceText,
+                    role: .source,
+                    segmentID: currentEntry.segment.segmentID,
+                    fontSize: typo.source,
+                    width: contentWidth,
+                    maximumLines: sourceLineLimit
+                ))
+            } else {
+                currentSourceGroup = DraftGroup(lines: [])
+            }
+        } else {
+            currentSourceGroup = DraftGroup(lines: [])
+        }
+        let effectiveSourceGap = currentSourceGroup.lines.isEmpty ? 0 : currentSourceGap
+        let currentSourceTop = currentTop + effectiveSourceGap + currentSourceGroup.height
+        let historyBottom = currentSourceTop + groupGap
         let historyAvailable = max(0, contentTop - historyBottom)
 
-        var positioned: [Line] = []
-        var historyGroups: [DraftGroup] = []
-        var compactHistoryGroups: [DraftGroup] = []
-        for segment in historySegments {
-            let group = Self.historyGroup(
-                segment,
-                translationOnly: input.translationOnly,
+        var selectedHistoryNewestFirst: [DraftGroup] = []
+        var historyRemaining = historyAvailable
+        for entry in historyEntries.reversed() {
+            let gapNeeded = selectedHistoryNewestFirst.isEmpty ? 0 : historyBlockGap
+            let availableForEntry = historyRemaining - gapNeeded
+            guard availableForEntry >= historyMetrics.lineHeight else { break }
+            let translationLines = Self.wrap(
+                text: entry.text,
+                role: .historyTranslation,
+                segmentID: entry.segment.segmentID,
+                fontSize: typo.history,
                 width: contentWidth,
-                translationSize: historySize,
-                sourceSize: historySourceSize
+                maximumLines: .max
             )
-            guard !group.lines.isEmpty else { continue }
-            historyGroups.append(group)
-            let compact = DraftGroup(lines: group.lines.filter { $0.role == .historyTranslation })
-            if !compact.lines.isEmpty { compactHistoryGroups.append(compact) }
-        }
-        let fullHistoryHeight = historyGroups.reduce(0) { $0 + $1.height }
-        let compactHistoryHeight = compactHistoryGroups.reduce(0) { $0 + $1.height }
-        let selectedHistory: [DraftGroup]
-        if fullHistoryHeight <= historyAvailable {
-            selectedHistory = historyGroups
-        } else if compactHistoryHeight <= historyAvailable {
-            selectedHistory = compactHistoryGroups
-        } else {
-            var compactSelection: [DraftGroup] = []
-            var compactHeight: CGFloat = 0
-            for group in compactHistoryGroups.reversed() {
-                guard compactHeight + group.height <= historyAvailable else { break }
-                compactSelection.insert(group, at: 0)
-                compactHeight += group.height
+            guard !translationLines.isEmpty else { continue }
+            let needsHistorySource = !input.translationOnly
+                && !entry.segment.sourceText.isEmpty
+                && entry.segment.sourceText != entry.text
+            let sourceLines = needsHistorySource
+                ? Self.wrap(
+                    text: entry.segment.sourceText,
+                    role: .historySource,
+                    segmentID: entry.segment.segmentID,
+                    fontSize: typo.historySource,
+                    width: contentWidth,
+                    maximumLines: .max
+                )
+                : []
+            let translationHeight = CGFloat(translationLines.count) * historyMetrics.lineHeight
+            let sourceHeight = CGFloat(sourceLines.count) * historySourceMetrics.lineHeight
+            let fullHeight = translationHeight + sourceHeight
+            if fullHeight <= availableForEntry {
+                selectedHistoryNewestFirst.append(DraftGroup(lines: translationLines + sourceLines))
+                historyRemaining -= gapNeeded + fullHeight
+            } else if translationHeight <= availableForEntry {
+                selectedHistoryNewestFirst.append(DraftGroup(lines: translationLines))
+                historyRemaining -= gapNeeded + translationHeight
+            } else {
+                let maxLines = Int((availableForEntry / historyMetrics.lineHeight).rounded(.down))
+                if maxLines >= 1 {
+                    let truncated = Self.wrap(
+                        text: entry.text,
+                        role: .historyTranslation,
+                        segmentID: entry.segment.segmentID,
+                        fontSize: typo.history,
+                        width: contentWidth,
+                        maximumLines: maxLines
+                    )
+                    if !truncated.isEmpty {
+                        selectedHistoryNewestFirst.append(DraftGroup(lines: truncated))
+                    }
+                }
+                break
             }
-            selectedHistory = compactSelection
         }
-        var historyTopCursor = contentTop
-        for group in selectedHistory {
+
+        var positioned: [Line] = []
+        var historyCursor = historyBottom
+        for group in selectedHistoryNewestFirst {
+            var top = historyCursor + group.height
             Self.position(
                 group,
-                top: &historyTopCursor,
+                top: &top,
                 inset: inset,
                 into: &positioned
             )
+            historyCursor += group.height + historyBlockGap
         }
 
-        if !sourceGroup.lines.isEmpty {
-            var sourceTopCursor = sourceSlotBottom + sourceGroup.height
+        if !currentSourceGroup.lines.isEmpty {
+            var sourceTopCursor = currentSourceTop
             Self.position(
-                sourceGroup,
+                currentSourceGroup,
                 top: &sourceTopCursor,
                 inset: inset,
                 into: &positioned
             )
         }
 
-        if !primaryGroup.lines.isEmpty {
-            var primaryTopCursor = primaryTop
+        if !currentGroup.lines.isEmpty {
+            var currentTopCursor = currentTop
             Self.position(
-                primaryGroup,
-                top: &primaryTopCursor,
+                currentGroup,
+                top: &currentTopCursor,
                 inset: inset,
                 into: &positioned
             )
-        }
-
-        let availableDraftLines = max(
-            0,
-            Int(((draftTop - bottomSafeY) / draftMetrics.lineHeight).rounded(.down))
-        )
-        let visibleDraftEntries = Self.selectVisibleDrafts(
-            draftEntries,
-            capacity: availableDraftLines
-        )
-        if !visibleDraftEntries.isEmpty {
-            let lineLimits = Self.draftLineLimits(
-                count: visibleDraftEntries.count,
-                availableLines: availableDraftLines
-            )
-            var draftTopCursor = draftTop
-            for (entry, lineLimit) in zip(visibleDraftEntries, lineLimits) {
-                let draftGroup = DraftGroup(lines: Self.wrap(
-                    text: entry.text,
-                    role: .draft,
-                    segmentID: entry.segment.segmentID,
-                    fontSize: draftSize,
-                    width: contentWidth,
-                    maximumLines: lineLimit
-                ))
-                Self.position(
-                    draftGroup,
-                    top: &draftTopCursor,
-                    inset: inset,
-                    into: &positioned
-                )
-            }
         }
 
         if let statusText = input.statusText {
@@ -450,7 +477,7 @@ struct SubtitleLayout: Equatable, Sendable {
                 text: statusText,
                 role: .status,
                 segmentID: nil,
-                fontSize: sourceSize,
+                fontSize: typo.source,
                 width: contentWidth,
                 maximumLines: 1
             ))
@@ -504,8 +531,8 @@ struct SubtitleLayout: Equatable, Sendable {
         let revisionKey: MotionKey? = kind == .revision
             ? from.lines.first { $0.role == .translation }.map(motionKey(for:))
             : nil
-        let draftAnchor = fromOrder.compactMap { fromBlocks[$0] }.first { $0.role == .draft }
         let eased = ease(progress)
+        let entryRise = max(10, to.size.height * 0.16)
         var result: [Line] = []
 
         for key in orderedKeys {
@@ -526,19 +553,16 @@ struct SubtitleLayout: Equatable, Sendable {
                     ))
                 }
                 if let toBlock {
-                    let startBaseline = draftAnchor?.firstBaseline ??
-                        (toBlock.firstBaseline - to.size.height * 0.28)
-                    let startScale = draftAnchor.map {
-                        clamp($0.fontSize / max(toBlock.fontSize, 0.001), 0.52, 0.82)
-                    } ?? 0.78
-                    let startGray = draftAnchor?.gray ?? 0.62
-                    let startOpacity = draftAnchor.map { min($0.opacity, 0.88) } ?? 0
                     result.append(contentsOf: transformed(
                         toBlock,
-                        firstBaseline: lerp(startBaseline, toBlock.firstBaseline, eased),
-                        fontScale: lerp(startScale, 1, eased),
-                        gray: lerp(startGray, toBlock.gray, eased),
-                        opacity: lerp(startOpacity, toBlock.opacity, eased),
+                        firstBaseline: lerp(
+                            toBlock.firstBaseline - entryRise,
+                            toBlock.firstBaseline,
+                            eased
+                        ),
+                        fontScale: lerp(0.92, 1, eased),
+                        gray: lerp(0.72, toBlock.gray, eased),
+                        opacity: lerp(0, toBlock.opacity, eased),
                         role: toBlock.role
                     ))
                 }
@@ -556,28 +580,38 @@ struct SubtitleLayout: Equatable, Sendable {
                         0.5,
                         1.2
                     )
-                    result.append(contentsOf: transformed(
-                        fromBlock,
-                        firstBaseline: lerp(fromBlock.firstBaseline, toBlock.firstBaseline, eased),
-                        fontScale: lerp(1, endScale, eased),
-                        gray: lerp(fromBlock.gray, toBlock.gray, eased),
-                        opacity: lerp(fromBlock.opacity, toBlock.opacity, eased),
-                        role: fromBlock.role
-                    ))
-                } else if fromBlock.role == .draft && toBlock.role == .translation {
-                    let startScale = clamp(
-                        fromBlock.fontSize / max(toBlock.fontSize, 0.001),
-                        0.52,
-                        0.82
-                    )
-                    result.append(contentsOf: transformed(
-                        toBlock,
-                        firstBaseline: lerp(fromBlock.firstBaseline, toBlock.firstBaseline, eased),
-                        fontScale: lerp(startScale, 1, eased),
-                        gray: lerp(fromBlock.gray, toBlock.gray, eased),
-                        opacity: lerp(min(fromBlock.opacity, 0.88), toBlock.opacity, eased),
-                        role: toBlock.role
-                    ))
+                    if fromBlock.lines.map(\.text) == toBlock.lines.map(\.text) {
+                        result.append(contentsOf: transformed(
+                            fromBlock,
+                            firstBaseline: lerp(fromBlock.firstBaseline, toBlock.firstBaseline, eased),
+                            fontScale: lerp(1, endScale, eased),
+                            gray: lerp(fromBlock.gray, toBlock.gray, eased),
+                            opacity: lerp(fromBlock.opacity, toBlock.opacity, eased),
+                            role: fromBlock.role
+                        ))
+                    } else {
+                        result.append(contentsOf: transformed(
+                            fromBlock,
+                            firstBaseline: lerp(fromBlock.firstBaseline, toBlock.firstBaseline, eased),
+                            fontScale: lerp(1, endScale, eased),
+                            gray: lerp(fromBlock.gray, toBlock.gray, eased),
+                            opacity: fromBlock.opacity * (1 - eased),
+                            role: fromBlock.role
+                        ))
+                        let startScale = clamp(
+                            fromBlock.fontSize / max(toBlock.fontSize, 0.001),
+                            0.5,
+                            1.5
+                        )
+                        result.append(contentsOf: transformed(
+                            toBlock,
+                            firstBaseline: lerp(fromBlock.firstBaseline, toBlock.firstBaseline, eased),
+                            fontScale: lerp(startScale, 1, eased),
+                            gray: lerp(fromBlock.gray, toBlock.gray, eased),
+                            opacity: toBlock.opacity * eased,
+                            role: toBlock.role
+                        ))
+                    }
                 } else {
                     let startScale = clamp(
                         fromBlock.fontSize / max(toBlock.fontSize, 0.001),
@@ -604,7 +638,7 @@ struct SubtitleLayout: Equatable, Sendable {
                 case .historyTranslation, .historySource:
                     lift = to.size.height * 0.16
                     endScale = 1
-                case .draft, .source, .status:
+                case .source, .status:
                     lift = 8
                     endScale = 1
                 }
@@ -620,19 +654,16 @@ struct SubtitleLayout: Equatable, Sendable {
             case let (nil, toBlock?):
                 switch toBlock.role {
                 case .translation:
-                    let startBaseline = draftAnchor?.firstBaseline ??
-                        (toBlock.firstBaseline - to.size.height * 0.28)
-                    let startScale = draftAnchor.map {
-                        clamp($0.fontSize / max(toBlock.fontSize, 0.001), 0.52, 0.82)
-                    } ?? 0.78
-                    let startGray = draftAnchor?.gray ?? 0.62
-                    let startOpacity = draftAnchor.map { min($0.opacity, 0.88) } ?? 0
                     result.append(contentsOf: transformed(
                         toBlock,
-                        firstBaseline: lerp(startBaseline, toBlock.firstBaseline, eased),
-                        fontScale: lerp(startScale, 1, eased),
-                        gray: lerp(startGray, toBlock.gray, eased),
-                        opacity: lerp(startOpacity, toBlock.opacity, eased),
+                        firstBaseline: lerp(
+                            toBlock.firstBaseline - entryRise,
+                            toBlock.firstBaseline,
+                            eased
+                        ),
+                        fontScale: lerp(0.92, 1, eased),
+                        gray: lerp(0.72, toBlock.gray, eased),
+                        opacity: lerp(0, toBlock.opacity, eased),
                         role: toBlock.role
                     ))
                 case .historyTranslation, .historySource:
@@ -642,16 +673,6 @@ struct SubtitleLayout: Equatable, Sendable {
                         fontScale: 1,
                         gray: toBlock.gray,
                         opacity: eased * toBlock.opacity,
-                        role: toBlock.role
-                    ))
-                case .draft:
-                    let delayed = ease(clamp((progress - 0.17) / 0.83, 0, 1))
-                    result.append(contentsOf: transformed(
-                        toBlock,
-                        firstBaseline: lerp(toBlock.firstBaseline - 8, toBlock.firstBaseline, delayed),
-                        fontScale: 1,
-                        gray: toBlock.gray,
-                        opacity: delayed * toBlock.opacity,
                         role: toBlock.role
                     ))
                 case .source:
@@ -698,7 +719,7 @@ struct SubtitleLayout: Equatable, Sendable {
     private static func motionKey(for line: Line) -> MotionKey {
         let family: MotionFamily
         switch line.role {
-        case .translation, .historyTranslation, .draft:
+        case .translation, .historyTranslation:
             family = .translation
         case .source, .historySource:
             family = .source
@@ -791,8 +812,6 @@ struct SubtitleLayout: Equatable, Sendable {
             (0.68, 1)
         case .historySource:
             (0.54, 1)
-        case .draft:
-            (0.62, 1)
         case .status:
             (0.82, 1)
         }
@@ -817,97 +836,6 @@ struct SubtitleLayout: Equatable, Sendable {
         )
     }
 
-    private static func fittedPrimaryGroup(
-        text: String,
-        segmentID: UUID,
-        width: CGFloat,
-        preferredSize: CGFloat,
-        minimumSize: CGFloat,
-        maximumHeight: CGFloat
-    ) -> DraftGroup {
-        var fontSize = preferredSize
-        var group = DraftGroup(lines: wrap(
-            text: text,
-            role: .translation,
-            segmentID: segmentID,
-            fontSize: fontSize,
-            width: width,
-            maximumLines: .max
-        ))
-        while group.height > maximumHeight, fontSize > minimumSize + 0.01 {
-            fontSize = max(minimumSize, fontSize - 0.5)
-            group = DraftGroup(lines: wrap(
-                text: text,
-                role: .translation,
-                segmentID: segmentID,
-                fontSize: fontSize,
-                width: width,
-                maximumLines: .max
-            ))
-        }
-        return group
-    }
-
-    private static func selectVisibleDrafts(
-        _ drafts: [(segment: SubtitleLayoutInput.Segment, text: String)],
-        capacity: Int
-    ) -> [(segment: SubtitleLayoutInput.Segment, text: String)] {
-        guard capacity > 0, !drafts.isEmpty else { return [] }
-        guard drafts.count > capacity else { return drafts }
-        if capacity == 1 { return [drafts[0]] }
-
-        var indices: [Int] = [0, drafts.count - 1]
-        var cursor = drafts.count - 2
-        while indices.count < capacity, cursor > 0 {
-            indices.append(cursor)
-            cursor -= 1
-        }
-        return indices.sorted().map { drafts[$0] }
-    }
-
-    private static func draftLineLimits(count: Int, availableLines: Int) -> [Int] {
-        guard count > 0, availableLines >= count else { return [] }
-        var limits = [Int](repeating: 1, count: count)
-        var remaining = availableLines - count
-        for index in stride(from: count - 1, through: 0, by: -1) where remaining > 0 {
-            let additional = min(remaining, 2)
-            limits[index] += additional
-            remaining -= additional
-        }
-        return limits
-    }
-
-    private static func historyGroup(
-        _ segment: SubtitleLayoutInput.Segment,
-        translationOnly: Bool,
-        width: CGFloat,
-        translationSize: CGFloat,
-        sourceSize: CGFloat
-    ) -> DraftGroup {
-        var drafts: [DraftLine] = []
-        if let translation = segment.translationText, !translation.isEmpty {
-            drafts.append(contentsOf: wrap(
-                text: translation,
-                role: .historyTranslation,
-                segmentID: segment.segmentID,
-                fontSize: translationSize,
-                width: width,
-                maximumLines: 2
-            ))
-            if !translationOnly, !segment.sourceText.isEmpty {
-                drafts.append(contentsOf: wrap(
-                    text: segment.sourceText,
-                    role: .historySource,
-                    segmentID: segment.segmentID,
-                    fontSize: sourceSize,
-                    width: width,
-                    maximumLines: 1
-                ))
-            }
-        }
-        return DraftGroup(lines: drafts)
-    }
-
     private static func position(
         _ group: DraftGroup,
         top: inout CGFloat,
@@ -928,11 +856,6 @@ struct SubtitleLayout: Equatable, Sendable {
             ))
             top -= draft.metrics.lineHeight
         }
-    }
-
-    private static func hasText(_ text: String?) -> Bool {
-        guard let text else { return false }
-        return !text.isEmpty
     }
 
     private static func wrap(

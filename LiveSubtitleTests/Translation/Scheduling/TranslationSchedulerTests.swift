@@ -425,6 +425,29 @@ func checkDeadlineIncludesQueueTime() async throws {
     await task10Stop(firstTextRig)
 }
 
+func checkNewestQueuedFinalStartsFirst() async throws {
+    let rig = try await task10MakeRig()
+    let running = [task10Segment(start: 0), task10Segment(start: 1_000)]
+    for segment in running { await rig.scheduler.submit(segment) }
+    try await task10Eventually("AI slots did not fill") { await rig.ai.receivedJobs.count == 2 }
+    let queued = [
+        task10Segment(start: 2_000),
+        task10Segment(start: 3_000),
+        task10Segment(start: 4_000)
+    ]
+    for segment in queued { await rig.scheduler.submit(segment) }
+    await task10Flush()
+    try task10Require(await rig.ai.receivedJobs.count == 2,
+                      "queued finals started above AI concurrency")
+    let active = await rig.ai.receivedJobs
+    await rig.ai.succeed(active[0])
+    try await task10Eventually("a queued final did not start") { await rig.ai.receivedJobs.count == 3 }
+    let started = await rig.ai.receivedJobs[2]
+    try task10Require(started.segmentID == queued[2].segmentID,
+                      "an older queued final started ahead of the newest final")
+    await task10Stop(rig)
+}
+
 func checkStaleErrorAndCancellationDoNotFallback() async throws {
     let rig = try await task10MakeRig()
     let segment = task10Segment()
@@ -558,6 +581,7 @@ private struct Task10HostChecks {
         try await checkDiagnosticsReportClearedQueueForModeAndFailure()
         try await checkConcurrencyAndQueueBounds()
         try await checkDeadlineIncludesQueueTime()
+        try await checkNewestQueuedFinalStartsFirst()
         try await checkStaleErrorAndCancellationDoNotFallback()
         try await checkRevisionBudget()
         try await checkFallbackLocksAndEpochAcknowledgement()
@@ -572,7 +596,7 @@ private struct Task10HostChecks {
         try await checkFallbackCandidateRevalidated()
         try await checkQueueOverflowAtDeadline()
         try await checkOutputControlSaturationIsExplicit()
-        print("18 TASK-10 host checks passed; no SDK/device behavior tested.")
+        print("19 TASK-10 host checks passed; no SDK/device behavior tested.")
     }
 }
 #else
@@ -605,6 +629,9 @@ struct TranslationSchedulerTests {
 
     @Test func testConcurrencyAndQueueBounds() async throws { try await checkConcurrencyAndQueueBounds() }
     @Test func testDeadlineIncludesQueueTime() async throws { try await checkDeadlineIncludesQueueTime() }
+    @Test func testNewestQueuedFinalStartsFirst() async throws {
+        try await checkNewestQueuedFinalStartsFirst()
+    }
     @Test func testStaleErrorAndCancellationDoNotFallback() async throws {
         try await checkStaleErrorAndCancellationDoNotFallback()
     }

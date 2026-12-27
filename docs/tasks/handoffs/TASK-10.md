@@ -54,3 +54,51 @@
 - G0 仍未完成；未连接真实 AI 服务，未验证真实本地模型、采集、识别、PiP 或设备生命周期。最终源码没有模拟器全量测试证据；合并远程 main 后的真机全量测试已通过。
 - `retainOnly` 对正在运行的淘汰 job 可能发出重复 dropped；不会启动新工作或触发回退，消费者仅将其作作用域校验后的清理事件。此非阻断项留待集成人评估。
 - TASK-13 装配时需保证协调器先写 store 保留集合再调用 submit，并在回退确认时传入增代 identity；配置变更和显式恢复 AI 继续由协调器统一处理。
+
+---
+
+# TASK-10 最新可见段优先调度交接
+
+- 本轮基线 commit：`4e03921`（当前分支 `codex/pip-focus-ab`）；本轮修改尚未提交。
+- 前置报告：本文件上方“TASK-10 交接”；G0 仍未完成。
+- 状态：待审查；真实 AI 延迟待验证。
+
+## 改动
+
+- 用户反馈 AI 翻译延迟影响阅读，当前可见句应尽快显示，并在看清后自然上移为历史。本轮调整调度器取任务顺序，让最新可运行任务优先获得释放出的并发槽。
+- `LiveSubtitle/Translation/Scheduling/TranslationJobQueue.swift`：新增 `popLast(where:)`，按条件从队尾向前找到最新任务并移除。
+- `LiveSubtitle/Translation/Scheduling/TranslationScheduler.swift`：`pump()` 在并发槽释放时改用 `popLast(where:)`，优先启动队列中最新的可运行任务；已运行任务、同段最新修订、队列容量 4、AI 并发 2、本地并发 1、溢出丢弃最旧待处理段、deadline、取消和回退语义均保持不变。
+- `LiveSubtitleTests/Translation/Scheduling/TranslationSchedulerTests.swift`：新增 `checkNewestQueuedFinalStartsFirst`，断言旧 final 与新 final 同时排队时，新 final 在并发槽释放后先启动；同步加入主机检查与 Swift Testing 包装，TASK-10 主机检查由 18 项增至 19 项。
+
+## 类型与装配
+
+- 无公共 `Contracts`、`Config`、Xcode 工程或 App 装配变化。
+- 未新增公共类型、协议或配置；队列仍为模块内部值类型。
+
+## 流、上限与取消
+
+- 队列容量、输出通道、控制保留区、总 deadline、首文本超时、限频、取消和回退路径均沿用原实现。
+- 最新优先只改变并发槽释放后的选取顺序，不改变溢出策略；队列满时仍优先淘汰最旧待处理任务。
+- 没有新增网络、持久化或日志；文本内容与密钥边界不变。
+
+## 验证
+
+| 命令或设备步骤 | 环境 / 用例数 | 结果 | 未通过原因 |
+| --- | --- | --- | --- |
+| `TASK10_HOST_CHECK` | Swift 6 严格并发、warnings-as-errors；19 项 | 全部通过；`checkNewestQueuedFinalStartsFirst` 覆盖最新 final 优先启动 | 不执行 iOS SDK／真实 AI 服务 |
+| 同一 TASK-10 host checks，`-sanitize=address` / `-sanitize=thread` | 19 项 | 均通过 | 不包含真实网络请求 |
+| `TASK11_HOST_CHECK` | Swift 6 严格并发、warnings-as-errors；Presentation 全套 | 全部通过 | 不执行真实 AVKit／设备行为 |
+| `TASK06_HOST_CHECK` | Swift 6 严格并发、warnings-as-errors；41 项 | 全部通过 | 不执行 iOS SDK／设备行为 |
+| `./scripts/verify.sh` | 文档、plist、工程、device-debug、device-release、simulator-tests | 退出码 0，全部通过（沙箱外运行，Swift 宏插件需要系统服务） | 构建证据，不代替行为测试或 G0 |
+| `./scripts/test.sh 56236763-272E-4BFD-815B-DF3F8DC23799 -parallel-testing-enabled NO -only-testing:LiveSubtitleTests CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-` | iPhone 17 模拟器，iOS 27.3；31 suites / 284 tests | 284 项全部通过 | 模拟器行为证据，不代替真实 AI 服务 |
+
+## 契约请求
+
+- 无公共 `Contracts` 变化。
+- 请集成人同步正式方案 §10.1：并发槽释放时优先执行最新可运行待翻译任务，队列溢出仍丢弃最旧待处理段。
+
+## 未验证与已知问题
+
+- 未连接真实 AI 服务，未验证真实网络延迟、首译文 P95 或云端故障回退；本轮仅验证调度顺序与固定夹具行为。
+- 本轮未做真机验收；G0 完整链路仍未完成。
+- 本轮修改未提交、未推送；主工作区有他人未提交改动，本轮未触碰。
