@@ -75,9 +75,10 @@ final class SetupViewModel: ObservableObject {
             return "正在启动字幕"
         case .running:
             if sessionStatus.effectiveMode == .localFallback {
-                return "AI 暂不可用，已切换为本地翻译"
+                let reason = sessionStatus.failure?.featureMessage ?? "AI 暂不可用"
+                return "\(reason)，已切换为本地翻译"
             }
-            return "等待声音"
+            return sessionStatus.aiTiming == nil ? "等待声音" : "AI 翻译中"
         case .stopping:
             return "正在停止并清空字幕"
         case .failed:
@@ -460,15 +461,27 @@ extension FailureCode {
         case .unauthorized:
             return "AI 接口授权失败，请检查 Key"
         case .rateLimited:
-            return "AI 服务请求过于频繁，请稍后重试"
+            return "AI 请求受限（HTTP 429）"
+        case .badRequest:
+            return "AI 请求参数错误（HTTP 400），请检查模型和参数"
+        case .endpointNotFound:
+            return "找不到接口或模型（HTTP 404）"
+        case .clientError:
+            return "AI 服务拒绝了请求（HTTP 4xx）"
         case .network:
             return "网络连接失败，请稍后重试"
         case .server:
             return "AI 服务暂时不可用"
-        case .incompatibleResponse, .refused, .invalidOutput:
-            return "AI 服务返回了无法使用的结果"
-        case .firstTextTimeout, .deadlineExceeded:
-            return "AI 翻译超时"
+        case .incompatibleResponse:
+            return "AI 返回格式不兼容"
+        case .refused:
+            return "AI 拒绝翻译该段"
+        case .invalidOutput:
+            return "AI 译文为空、超长或不完整"
+        case .firstTextTimeout:
+            return "AI 首个译文超时（\(RuntimePolicy.aiFirstTextTimeout.components.seconds) 秒）"
+        case .deadlineExceeded:
+            return "AI 整段翻译超时（含排队 \(RuntimePolicy.jobLifetime.components.seconds) 秒）"
         }
     }
 }

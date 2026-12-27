@@ -57,13 +57,14 @@ private func cloudCollect(_ stream: AsyncStream<TranslationUpdate>) async -> [Tr
     return updates
 }
 
-private func checkRequestContract(withContext: Bool = false) async throws {
+private func checkRequestContract(withContext: Bool = false, ark: Bool = false) async throws {
     CloudURLProtocol.reset()
     CloudURLProtocol.setHandler { _ in .sse(
         "data: {\"choices\":[{\"delta\":{\"content\":\"十分钟后发车。\"}}]}\n\n"
         + "data: [DONE]\n\n"
     ) }
-    let profile = cloudProfile()
+    let profile = ark ? cloudProfile(endpoint: "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
+                                     model: "doubao-seed-evolving-latest-version") : cloudProfile()
     let key = "synthetic-test-credential"
     let credentials = CloudCredentialStoreStub(keys: [profile.id: key])
     let translator = CompatibleChatTranslator(credentials: credentials, configuration: cloudConfiguration())
@@ -83,7 +84,10 @@ private func checkRequestContract(withContext: Bool = false) async throws {
     try cloudRequire(request.headers["Authorization"] == "Bearer \(key)", "Bearer header missing")
     try cloudRequire(request.headers["Content-Type"] == "application/json", "JSON content type missing")
     let body = try JSONSerialization.jsonObject(with: request.body ?? Data()) as? [String: Any]
-    try cloudRequire(Set(body?.keys.map { $0 } ?? []) == Set(["model", "messages", "stream"]), "request contains extra fields")
+    try cloudRequire(Set(body?.keys.map { $0 } ?? []) == Set(["model", "messages", "stream"] + (ark ? ["thinking"] : [])), "request contains extra fields")
+    if ark {
+        try cloudRequire(body?["thinking"] as? [String: String] == ["type": "disabled"], "thinking enabled")
+    }
     try cloudRequire(body?["model"] as? String == profile.model, "wrong model")
     try cloudRequire(body?["stream"] as? Bool == true, "stream was not enabled")
     let messages = body?["messages"] as? [[String: Any]]
@@ -263,6 +267,7 @@ private func checkLimitsAndHTTPFailures() async throws {
     try cloudRequire(oversizedResponse.last?.failure == .invalidOutput, "response above 256 KiB was accepted")
 
     for (status, expected) in [
+        (400, FailureCode.badRequest), (404, .endpointNotFound), (422, .clientError),
         (401, FailureCode.unauthorized), (403, .unauthorized),
         (429, .rateLimited), (500, .server), (503, .server)
     ] {
@@ -499,6 +504,7 @@ private struct CompatibleChatTranslatorHostChecks {
 struct CompatibleChatTranslatorTests {
     @Test func testPromptPlacesContextAndHintInUserOnly() async throws { try await checkRequestContract(withContext: true) }
     @Test func testNoContextTagsWhenEmpty() async throws { try await checkRequestContract() }
+    @Test func testArkDisablesThinking() async throws { try await checkRequestContract(ark: true) }
     @Test func testRequestContract() async throws { try await checkRequestContract() }
     @Test func testEndpointRejectsUnsafeConfiguration() async throws {
         try await checkEndpointRejectsUnsafeConfiguration()

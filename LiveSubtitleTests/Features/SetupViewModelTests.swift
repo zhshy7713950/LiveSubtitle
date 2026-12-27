@@ -241,6 +241,10 @@ func testUserFacingStates() async throws {
     try await featureMainActorEventually("fallback state was not understandable") {
         setup.statusText.contains("本地翻译")
     }
+    await rig.session.emit(makeFeatureStatus(phase: .running, requestedMode: .ai, effectiveMode: .localFallback, failure: .firstTextTimeout))
+    try await featureMainActorEventually("missing AI fallback reason") {
+        setup.statusText.contains("首个译文") && setup.statusText.contains("本地翻译")
+    }
     await rig.session.emit(makeFeatureStatus(phase: .failed, failure: .localTranslationFailed))
     try await featureMainActorEventually("local failure was not understandable") {
         setup.statusText.contains("本地翻译失败")

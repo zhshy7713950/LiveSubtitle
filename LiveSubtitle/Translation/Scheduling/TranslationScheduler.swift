@@ -34,7 +34,23 @@ actor TranslationScheduler: TranslationScheduling {
         let job: TranslationJob
         let contextGeneration: UInt64
         let contextIDs: [UUID]
-        var firstTextReceived = false
+        var started: MonotonicInstant?
+        var firstText: MonotonicInstant?
+
+        func measured(_ job: TranslationJob, at end: MonotonicInstant) -> TranslationJob {
+            guard job.cloudProfile != nil else { return job }
+            func ms(_ from: MonotonicInstant, _ to: MonotonicInstant) -> UInt64 {
+                (max(from.uptimeNanoseconds, to.uptimeNanoseconds) - from.uptimeNanoseconds) / 1_000_000
+            }
+            var result = job
+            result.aiTiming = AIRequestTiming(
+                queueMS: ms(job.createdAt, started ?? end),
+                firstTextMS: firstText.map { ms(started ?? job.createdAt, $0) },
+                requestMS: started.map { ms($0, end) },
+                totalMS: ms(job.createdAt, end)
+            )
+            return result
+        }
     }
 
     private struct RunningJob {
@@ -381,6 +397,7 @@ actor TranslationScheduler: TranslationScheduling {
                 recent.sort { $0.start < $1.start }
                 trimContext()
             }
+            jobs[job.jobID]?.started = now
             finalRequests[job.segmentID, default: 0] += 1
         }
 
@@ -420,8 +437,8 @@ actor TranslationScheduler: TranslationScheduling {
             handleFailure(job, reason: .invalidOutput)
             return
         }
-        if !update.text.isEmpty && !state.firstTextReceived {
-            state.firstTextReceived = true
+        if !update.text.isEmpty && state.firstText == nil {
+            state.firstText = clock.now()
             jobs[job.jobID] = state
             firstTextTasks.removeValue(forKey: job.jobID)?.cancel()
         }
@@ -429,7 +446,7 @@ actor TranslationScheduler: TranslationScheduling {
             recent[index].translation = update.text
             trimContext()
         }
-        emit(.translation(job: job, update: update))
+        emit(.translation(job: state.measured(job, at: clock.now()), update: update))
         if update.isFinal {
             retire(job.jobID)
         }
@@ -476,12 +493,12 @@ actor TranslationScheduler: TranslationScheduling {
             handleFailure(job, reason: .deadlineExceeded)
             return
         }
-        guard firstText, !state.firstTextReceived else { return }
+        guard firstText, state.firstText == nil else { return }
         handleFailure(job, reason: .firstTextTimeout)
     }
 
     private func handleFailure(_ job: TranslationJob, reason: FailureCode) {
-        guard jobs[job.jobID] != nil, identity == job.identity, isRetained(job.segmentID),
+        guard let state = jobs[job.jobID], identity == job.identity, isRetained(job.segmentID),
               submissions[job.segmentID]?.segment.sourceRevision == job.sourceRevision else { return }
         let firstPendingFailure = pendingFailures.isEmpty
         fallbackCandidate = latestCandidate()
@@ -491,7 +508,7 @@ actor TranslationScheduler: TranslationScheduling {
         _ = queue.remove(jobID: job.jobID)
         retire(job.jobID)
         running[job.jobID]?.task.cancel()
-        emit(.failed(job: job, reason: reason))
+        emit(.failed(job: state.measured(job, at: clock.now()), reason: reason))
         if job.cloudProfile != nil && firstPendingFailure {
             emit(.fallbackRequested(identity: job.identity, reason: reason))
         }

@@ -14,6 +14,7 @@ actor SessionCoordinator: SessionCoordinating {
     private var requestedMode: RequestedMode = .local
     private var effectiveMode: EffectiveMode = .local
     private var failure: FailureCode?
+    private var aiTiming: AIRequestTiming?
     private var terminalFailure: FailureCode?
     private var languageEpoch: UInt64 = 1
     private var engineEpoch: UInt64 = 0
@@ -45,7 +46,8 @@ actor SessionCoordinator: SessionCoordinating {
             identity: identity,
             requestedMode: requestedMode,
             effectiveMode: effectiveMode,
-            failure: failure
+            failure: failure,
+            aiTiming: aiTiming
         )
     }
 
@@ -492,6 +494,10 @@ actor SessionCoordinator: SessionCoordinating {
               job.jobID == update.jobID, job.segmentID == update.segmentID,
               job.sourceRevision == update.sourceRevision,
               retainedRevisions[job.segmentID] == job.sourceRevision else { return }
+        if update.isFinal, let timing = job.aiTiming, effectiveMode == .ai {
+            aiTiming = timing
+            publishStatus()
+        }
         await dependencies.captions.apply(update, for: job, now: dependencies.clock.now())
         guard isCurrent(job.identity) else { return }
         await refreshCaptions()
@@ -527,6 +533,7 @@ actor SessionCoordinator: SessionCoordinating {
             return
         }
         if job.cloudProfile != nil && mode == .ai {
+            aiTiming = job.aiTiming
             await receiveFallback(eventIdentity: job.identity, reason: reason)
         } else {
             _ = beginStop(reason: .componentFailure, failure: reason)
@@ -587,6 +594,7 @@ actor SessionCoordinator: SessionCoordinating {
         )
         identity = newIdentity
         effectiveMode = mode
+        if mode != .localFallback { aiTiming = nil }
         requestedMode = config.requestedMode
         self.config = config
         publishStatus()
@@ -697,6 +705,7 @@ actor SessionCoordinator: SessionCoordinating {
             failure = newFailure
             terminalFailure = newFailure
         }
+        aiTiming = nil
         phase = .stopping
         publishStatus()
         let sessionID = identity?.sessionID

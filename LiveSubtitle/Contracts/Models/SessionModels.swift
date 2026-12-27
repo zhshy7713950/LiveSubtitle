@@ -52,7 +52,15 @@ enum FailureCode: String, Error, Sendable, Codable {
     case unavailable, unsupportedLanguage, assetsMissing, preparationCancelled
     case captureFailed, speechFailed, localTranslationFailed, pipFailed
     case invalidConfiguration, unauthorized, rateLimited, network, server
+    case badRequest, endpointNotFound, clientError
     case incompatibleResponse, refused, invalidOutput, firstTextTimeout, deadlineExceeded
+}
+
+struct AIRequestTiming: Sendable, Equatable {
+    let queueMS: UInt64
+    let firstTextMS: UInt64?
+    let requestMS: UInt64?
+    let totalMS: UInt64
 }
 
 struct SessionStatus: Sendable {
@@ -61,4 +69,5 @@ struct SessionStatus: Sendable {
     let requestedMode: RequestedMode
     let effectiveMode: EffectiveMode
     let failure: FailureCode?
+    var aiTiming: AIRequestTiming? = nil
 }

@@ -579,6 +579,22 @@ private struct Task10HostChecks {
 struct TranslationSchedulerTests {
     @Test func diagnosticsReflectQueueMutationsSynchronously() async throws { try await checkDiagnosticsReflectQueueMutationsSynchronously() }
     @Test func diagnosticsReportClearedQueueForModeAndFailure() async throws { try await checkDiagnosticsReportClearedQueueForModeAndFailure() }
+    @Test func testAIRequestTiming() async throws {
+        let rig = try await task10MakeRig()
+        await rig.scheduler.submit(task10Segment())
+        try await task10Eventually("request missing") { await rig.ai.receivedJobs.count == 1 }
+        let job = await rig.ai.receivedJobs[0]
+        rig.clock.advance(toMilliseconds: 250)
+        await rig.ai.emit(job, isFinal: false)
+        try await task10Eventually("first text missing") { await task10Translations(rig.collector.events).count == 1 }
+        rig.clock.advance(toMilliseconds: 950)
+        await rig.ai.fail(job, reason: .network)
+        try await task10Eventually("failure missing") { await task10Failed(rig.collector.events).count == 1 }
+        let timing = await task10Failed(rig.collector.events).first?.job.aiTiming
+        #expect(timing == AIRequestTiming(queueMS: 0, firstTextMS: 250, requestMS: 950, totalMS: 950))
+        await task10Stop(rig)
+    }
+
     @Test func testProvisionalNeverCallsAI() async throws {
         let rig = try await task10MakeRig()
         await rig.scheduler.submit(task10Segment(stability: .provisional))

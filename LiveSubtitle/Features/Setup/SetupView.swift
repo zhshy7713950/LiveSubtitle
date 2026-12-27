@@ -94,6 +94,24 @@ struct SetupView: View {
 
                 Section("当前状态") {
                     Text(viewModel.statusText)
+                    if let timing = viewModel.sessionStatus?.aiTiming {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("最近一次 AI 翻译 · 总计 \(timing.totalMS) 毫秒")
+                            Text("排队 \(timing.queueMS) 毫秒")
+                            if let request = timing.requestMS {
+                                Text("请求耗时 \(request) 毫秒")
+                                if let first = timing.firstTextMS {
+                                    Text("首个译文 \(first) 毫秒（从请求开始）")
+                                } else {
+                                    Text("未收到译文")
+                                }
+                            } else {
+                                Text("排队期间已超时，未发出请求")
+                            }
+                        }
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    }
                     if viewModel.sessionStatus?.effectiveMode == .localFallback {
                         Button("恢复 AI") {
                             Task { await viewModel.restoreAI() }

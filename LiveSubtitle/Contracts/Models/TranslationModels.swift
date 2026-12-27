@@ -18,6 +18,7 @@ struct TranslationJob: Sendable {
     let cloudProfile: CloudProfile?
     let createdAt: MonotonicInstant
     let deadline: MonotonicInstant
+    var aiTiming: AIRequestTiming? = nil
     var context: [TranslationContextEntry] = []
     var topicHint: String? = nil
 }
