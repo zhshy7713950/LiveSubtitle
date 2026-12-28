@@ -16,8 +16,8 @@ required = [
 errors = [f'Missing: {path}' for path in required if not (ROOT / path).is_file()]
 cards = sorted((ROOT / 'docs/tasks').glob('TASK-*.md'))
 ids = [re.match(r'TASK-(\d+)-', path.name).group(1) for path in cards]
-if ids != [f'{i:02}' for i in range(1, 16)]:
-    errors.append(f'Expected TASK-01 through TASK-15 exactly once, got {ids}')
+if ids != [f'{i:02}' for i in range(1, 21)]:
+    errors.append(f'Expected TASK-01 through TASK-20 exactly once, got {ids}')
 for card in cards:
     for heading in ('## 文件所有权', '## 接口', '## 验收', '## 执行步骤'):
         if heading not in card.read_text():

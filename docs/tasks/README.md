@@ -21,6 +21,11 @@
 | [TASK-13](TASK-13-integration.md) | 装配、系统事件、诊断 | TASK-03～12 已验证合入 | App、Diagnostics、共享文件 |
 | [TASK-14](TASK-14-validation.md) | A01–A24、30分钟、P95 | TASK-13 | 验收与性能报告 |
 | [TASK-15](TASK-15-beta.md) | 内测安装与交接 | TASK-14 | 内测交付文档 |
+| [TASK-16](TASK-16-ai-context.md) | AI 有界上下文与新提示词 | 集成人契约 commit | Translation/Scheduling、Cloud |
+| [TASK-17](TASK-17-final-only-ai.md) | 整句才交 AI | 集成人契约 commit | Translation/Scheduling、Presentation |
+| [TASK-18](TASK-18-topic-hint.md) | 主题与专有名词提示 | 集成人契约 commit | Features、Storage、Speech |
+| [TASK-19](TASK-19-app-matrix.md) | 跨 App 兼容矩阵 | TASK-13（可与 14 并行） | 兼容报告 |
+| [TASK-20](TASK-20-quality-eval.md) | 翻译质量基线与对比 | TASK-16～18 | 质量报告 |
 
 任务同时拥有对应测试子目录，准确路径见任务卡。TASK-07、08、10 的测试分别在 Translation/Local、Cloud、Scheduling，避免重叠。
 
@@ -43,6 +48,11 @@ flowchart TD
   S & A & R & C & L & N & K & Q & P & U --> I[TASK-13 单一集成]
   I --> V[TASK-14 验收]
   V --> B[TASK-15 内测交付]
+  K2[契约 commit：上下文与主题字段] --> T16[TASK-16 AI 上下文]
+  K2 --> T17[TASK-17 整句交 AI]
+  K2 --> T18[TASK-18 主题提示]
+  I --> M[TASK-19 App 矩阵]
+  T16 & T17 & T18 --> E[TASK-20 质量对比]
 ```
 
 “独立开发”指可在固定 Ports、自己的 doubles 和自己的目录中完成、编译、测试和提交。真实端到端验收仍需其他实现及设备，不能因为独立测试通过就把整个功能写成可用。

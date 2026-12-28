@@ -53,6 +53,7 @@ flowchart LR
 - `CaptionStoring.snapshot` 包括所有保留段（最多十段）；renderer 按 displayCount 和实际尺寸决定可见部分。段淘汰时协调器把当前保留 ID 交给调度器 `retainOnly` 同步清引用。
 - `LanguageAssetManaging` 在 MainActor，为 Translation 的前台下载 UI 保留桥接空间；TASK-05 交付可供 TASK-12 嵌入的 `LanguagePreparationHost`，不把非 Sendable TranslationSession 放进公共模型。TASK-07 仅使用已安装资源创建非 UI 会话。
 - profile 的 revision 由 `PreferencesStoring.saveProfile` 实现按已存版本单调递增；UI 保存后重新读取已保存 profile，不自行再次递增。运行中编辑profile、选中不同profile、替换／删除Key，必须先 await `cloudProfileWillChange` 关闭AI入口、失效旧代次并等待取消，再写存储；之后调用 `cloudProfileDidChange` 重读新配置，保持本地，等用户显式恢复。Key变更也要保存新profile revision。
+- AI 上下文环形缓冲由 Scheduling 持有，按 identity 隔离，随 `retainOnly`、换代、discontinuity、停止清空；Cloud 只读取 job 内冻结的上下文和主题提示快照，不读取全局状态。
 
 ## 流与生命周期
 
